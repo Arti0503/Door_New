@@ -564,9 +564,44 @@ namespace CCEPL_CAD.Models
         public float Value;
         public string Remark;
 
-        public int AsInt => Mathf.RoundToInt(Value);
-        public bool AsBool => Value > 0.5f;
-        public float AsFloat => Value;
+        public int AsInt
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(Remark))
+                {
+                    if (int.TryParse(Remark, out int r)) return r;
+                    if (float.TryParse(Remark, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float rf)) return Mathf.RoundToInt(rf);
+                }
+                return Mathf.RoundToInt(Value);
+            }
+        }
+
+        public bool AsBool
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(Remark))
+                {
+                    if (bool.TryParse(Remark, out bool b)) return b;
+                    if (int.TryParse(Remark, out int i)) return i != 0;
+                    if (float.TryParse(Remark, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float f)) return f > 0.5f;
+                }
+                return Value > 0.5f;
+            }
+        }
+
+        public float AsFloat
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(Remark))
+                {
+                    if (float.TryParse(Remark, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float f)) return f;
+                }
+                return Value;
+            }
+        }
     }
     
     [Serializable]

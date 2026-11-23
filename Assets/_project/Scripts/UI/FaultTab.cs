@@ -45,9 +45,6 @@ namespace CCEPL_CAD
         /// </summary>
         void OnFaultClick()
         {
-#if !UNITY_EDITOR
-            return;
-#endif
             EventManager.OnFaultClick?.Invoke(_faultIndex);
         }
 

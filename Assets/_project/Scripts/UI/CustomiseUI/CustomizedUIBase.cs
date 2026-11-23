@@ -96,8 +96,6 @@ namespace CCEPL_CAD
         /// </summary>
         public virtual void TriggerFault(int faultIndex)
         {
-            if(RefManager.Instance.FaultManager.IsFaultStart) return;
-
             var playWithIdle = RefManager.Instance != null &&
                                RefManager.Instance.FaultManager != null &&
                                RefManager.Instance.FaultManager.playWithIdle;

@@ -338,7 +338,7 @@ namespace CCEPL_CAD
                 if (token is not JObject parsedObject) return;
 
                 // 1. Check for Command & Fault Triggering (including Hvac.Fault array)
-                bool hasCommand = false;//TryProcessJsonCommand(parsedObject);
+                bool hasCommand = TryProcessJsonCommand(parsedObject);
 
                 // Check if this payload also contains continuous animation / settings data
                 bool hasSystemSettings = parsedObject.ContainsKey("Hvac") ||
@@ -426,52 +426,70 @@ namespace CCEPL_CAD
                 SendString(JsonConvert.SerializeObject(targetParameters));
                 
                 
-                var faultParameters = targetParameters.Parameters.FindAll(p => p.Unit is "Code" or "Command");
-
-                var faultCommand = faultParameters.Find(p => p.Unit.Equals("Command", StringComparison.OrdinalIgnoreCase)).AsInt;
-                var faultCode = faultParameters.Find(p => p.Name.Equals("Fault_Code_Trigger", StringComparison.OrdinalIgnoreCase)).AsInt;
-                var faultCause=  faultParameters.Find(p => p.Name.Equals("Fault_Cause_Trigger", StringComparison.OrdinalIgnoreCase)).AsInt;
-                var faultSkip= faultParameters.Find(p => p.Name.Equals("Fault_Skip_Trigger", StringComparison.OrdinalIgnoreCase)).AsInt;
-                
-                // Command Action: 0 = Idle, 1 = Trigger, 2 = Reset
-                if (faultCommand == 1) // Trigger Fault
+                if (targetParameters.Parameters != null && targetParameters.Parameters.Count > 0)
                 {
-                    if (faultCode > 0)
+                    GenericParameter FindParam(string identifier)
                     {
-                        if (_lastFaultCommandAction != 1 || _lastFaultCodeTrigger != faultCode)
+                        return targetParameters.Parameters.Find(p =>
+                            string.Equals(p.Name, identifier, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(p.Label, identifier, StringComparison.OrdinalIgnoreCase) ||
+                            (p.Unit != null && p.Unit.IndexOf(identifier, StringComparison.OrdinalIgnoreCase) >= 0)
+                        );
+                    }
+
+                    var faultCodeParam = FindParam("Fault_Code_Trigger");
+                    var faultCommandParam = FindParam("Fault_Command_Action") ?? 
+                        targetParameters.Parameters.Find(p => string.Equals(p.DataType, "Command", StringComparison.OrdinalIgnoreCase) || 
+                                                              string.Equals(p.Unit, "Command", StringComparison.OrdinalIgnoreCase));
+                    var faultCauseParam = FindParam("Fault_Cause_Trigger");
+                    var faultSkipParam = FindParam("Fault_Skip_Trigger");
+
+                    int faultCode = faultCodeParam != null ? faultCodeParam.AsInt : 0;
+                    int faultCommand = faultCommandParam != null ? faultCommandParam.AsInt : 0;
+                    int faultCause = faultCauseParam != null ? faultCauseParam.AsInt : 0;
+                    int faultSkip = faultSkipParam != null ? faultSkipParam.AsInt : 0;
+
+                    // Command Action: 0 = Idle, 1 = Trigger, 2 = Reset
+                    // If faultCommand == 1 OR if faultCode > 0 changed, trigger fault
+                    if (faultCommand == 1 || (faultCommand != 2 && faultCode > 0))
+                    {
+                        if (faultCode > 0)
                         {
-                            _lastFaultCommandAction = 1;
-                            _lastFaultCodeTrigger = faultCode;
-                            Debug.Log($"[UDPManager] LabVIEW Fault Trigger Received -> Fault Code: {faultCode} (Cause: {faultCause})");
-                            EventManager.RequestTriggerFault?.Invoke(faultCode);
+                            if (_lastFaultCommandAction != 1 || _lastFaultCodeTrigger != faultCode)
+                            {
+                                _lastFaultCommandAction = 1;
+                                _lastFaultCodeTrigger = faultCode;
+                                Debug.Log($"[UDPManager] LabVIEW Fault Trigger Received -> Fault Code: {faultCode} (Cause: {faultCause})");
+                                EventManager.RequestTriggerFault?.Invoke(faultCode);
+                            }
                         }
                     }
-                }
-                else if (faultCommand == 2) // Reset Fault
-                {
-                    if (_lastFaultCommandAction != 2)
+                    else if (faultCommand == 2 || (faultCommand == 0 && faultCode == 0 && _lastFaultCodeTrigger != 0)) // Reset Fault
                     {
-                        _lastFaultCommandAction = 2;
-                        _lastFaultCodeTrigger = 0;
-                        Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
-                        EventManager.RequestResetFault?.Invoke();
-                        var resetAck = new FaultResetPayload();
-                        SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                        if (_lastFaultCommandAction != 2)
+                        {
+                            _lastFaultCommandAction = 2;
+                            _lastFaultCodeTrigger = 0;
+                            Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
+                            EventManager.RequestResetFault?.Invoke();
+                            var resetAck = new FaultResetPayload();
+                            SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                        }
                     }
-                }
-                else if (faultCommand == 0) // Idle
-                {
-                    _lastFaultCommandAction = 0;
-                    if (faultCode == 0)
+                    else if (faultCommand == 0) // Idle
                     {
-                        _lastFaultCodeTrigger = 0;
+                        _lastFaultCommandAction = 0;
+                        if (faultCode == 0)
+                        {
+                            _lastFaultCodeTrigger = 0;
+                        }
                     }
-                }
-                
-                if(faultSkip == 1)
-                {
-                    Debug.Log("[UDPManager] LabVIEW Fault Skip Step Received -> Executing Skip");
-                    EventManager.RequestSkipStep?.Invoke();
+
+                    if (faultSkip == 1)
+                    {
+                        Debug.Log("[UDPManager] LabVIEW Fault Skip Step Received -> Executing Skip");
+                        EventManager.RequestSkipStep?.Invoke();
+                    }
                 }
                 
             }

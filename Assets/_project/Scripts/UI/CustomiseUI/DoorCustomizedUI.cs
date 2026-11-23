@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using CCEPL_CAD.Models;
@@ -508,11 +509,23 @@ namespace CCEPL_CAD
             if (genericParameterGroup == null || genericParameterGroup.Parameters == null) return;
             
             var genericParameters = genericParameterGroup.Parameters;
-            var speedParameters = genericParameters.FindAll(p => p.Unit == "Speed");
-            var boolParameters = genericParameters.FindAll(p => p.Unit is "Toggle" or "Bool" or "Boolean");
-            var quitParameter = genericParameters.Find(p => p.Unit == "DS3D OFF");
-            var sliderUIParameter= genericParameters.Find(p => p.Unit == "SliderUI");
 
+            GenericParameter FindParam(string identifier)
+            {
+                return genericParameters.Find(p =>
+                    string.Equals(p.Name, identifier, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(p.Label, identifier, StringComparison.OrdinalIgnoreCase) ||
+                    (p.Unit != null && p.Unit.IndexOf(identifier, StringComparison.OrdinalIgnoreCase) >= 0)
+                );
+            }
+
+            var quitParameter = genericParameters.Find(p => 
+                string.Equals(p.DataType, "DS3D OFF", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p.Unit, "DS3D OFF", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p.Unit, "DS3D Application Quit", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p.Label, "Application Quit", StringComparison.OrdinalIgnoreCase));
+
+            var sliderUIParameter = FindParam("SliderUI");
             if (sliderUIParameter != null)
             {
                 IsCustomUIVisible = sliderUIParameter.AsBool;
@@ -521,25 +534,34 @@ namespace CCEPL_CAD
 
             if (timingSlider)
             {
-                var value=speedParameters.Find(p => p.Name == "door_motion_time")?.Value ?? doorMotionDurationSeconds;
-                doorMotionDurationSeconds = Mathf.Clamp(value, 1f, 10f);
-                timingSlider.value = doorMotionDurationSeconds;
-                UpdateTimingUI(doorMotionDurationSeconds);
-                SetAnimatorSpeed();
+                var timingParam = FindParam("door_motion_time");
+                if (timingParam != null)
+                {
+                    doorMotionDurationSeconds = Mathf.Clamp(timingParam.AsFloat, 1f, 10f);
+                    timingSlider.value = doorMotionDurationSeconds;
+                    UpdateTimingUI(doorMotionDurationSeconds);
+                    SetAnimatorSpeed();
+                }
             }
 
             if (obstacleRetrySlider)
             {
-                var value=speedParameters.Find(p => p.Name == "max_obstacle_retries")?.Value ?? doorMotionDurationSeconds;
-                maxObstacleRetries = Mathf.Clamp(Mathf.RoundToInt(value), 1, 5);
-                if (obstacleRetrySlider) obstacleRetrySlider.value = maxObstacleRetries;
-                UpdateObstacleRetryUI(maxObstacleRetries);
+                var retryParam = FindParam("max_obstacle_retries");
+                if (retryParam != null)
+                {
+                    maxObstacleRetries = Mathf.Clamp(retryParam.AsInt, 1, 5);
+                    obstacleRetrySlider.value = maxObstacleRetries;
+                    UpdateObstacleRetryUI(maxObstacleRetries);
+                }
             }
             
-            foreach (var genericParameter in boolParameters)
+            foreach (var genericParameter in genericParameters)
             {
-                var visible = genericParameter.Value > 0;
-                switch (genericParameter.Name)
+                var visible = genericParameter.AsBool;
+                string paramId = !string.IsNullOrEmpty(genericParameter.Label) ? genericParameter.Label : genericParameter.Name;
+                if (string.IsNullOrEmpty(paramId)) continue;
+
+                switch (paramId.ToLowerInvariant())
                 {
                     case "open_left":
                         if (visible) OpenLeftDoor();
@@ -585,10 +607,9 @@ namespace CCEPL_CAD
 #if UNITY_EDITOR
                 UnityEditor.EditorApplication.isPlaying = false;
 #else
-                            Application.Quit();
+                Application.Quit();
 #endif
             }
-
         }
 
         /// <summary>

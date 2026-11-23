@@ -592,10 +592,7 @@ namespace CCEPL_CAD
             SetModesUI(true);
 
             _currentFaultIndex = faultIndex;
-            if (isRestoring)
-            {
-                CustomizedUIBase.Instance?.TriggerFault(faultIndex);
-            }
+            CustomizedUIBase.Instance?.TriggerFault(faultIndex);
             if (_refManager != null && _refManager.FaultManager != null) _refManager.FaultManager.IsFaultStart = true;
             _faultTabs.ForEach(x => x.ResetGraphics());
             var matchingTab = _faultTabs.Find(x => x._faultIndex == faultIndex);
