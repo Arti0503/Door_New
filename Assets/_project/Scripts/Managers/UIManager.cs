@@ -45,6 +45,8 @@ namespace CCEPL_CAD
 
         private bool leftOpen = false;
         private bool rightOpen = false;
+        public bool IsToolsOpen => leftOpen;
+        public bool IsModesOpen => rightOpen;
 
         private Vector2 toolsPanelOpenPos;
         private Vector2 toolsPanelClosedPos;
@@ -128,10 +130,13 @@ namespace CCEPL_CAD
             if (_uiRef.VideoPanel != null && _uiRef.VideoPlayer != null && _uiRef.VideoClips != null &&
                 _uiRef.VideoClips.Count > 0)
             {
-                _uiRef.VideoPlayer.clip = _uiRef.VideoClips[currentClipIndex];
-                _uiRef.VideoPlayer.Play();
-                _uiRef.VideoPanel.gameObject.SetActive(true);
                 _uiRef.VideoPlayer.loopPointReached += VideoPlayeManager;
+                var videoBtn = _uiRef.VideoPanel.GetComponent<Button>();
+                if (videoBtn == null) videoBtn = _uiRef.VideoPanel.gameObject.AddComponent<Button>();
+                videoBtn.transition = Selectable.Transition.None;
+                videoBtn.onClick.RemoveListener(SkipIntro);
+                videoBtn.onClick.AddListener(SkipIntro);
+                PlayIntroClip(currentClipIndex);
             }
 
             EventManager.OnToolSelected += ToolSelect;
@@ -184,7 +189,12 @@ namespace CCEPL_CAD
             _uiRef.SkipFaultStepBtn.onClick.RemoveAllListeners();
             _uiRef.BackStepBtn.onClick.RemoveAllListeners();
             _uiRef.FaultResetBtn.onClick.RemoveAllListeners();
-            _uiRef.VideoPlayer.loopPointReached -= VideoPlayeManager;
+            if (_uiRef.VideoPlayer != null) _uiRef.VideoPlayer.loopPointReached -= VideoPlayeManager;
+            if (_uiRef.VideoPanel != null)
+            {
+                var videoBtn = _uiRef.VideoPanel.GetComponent<Button>();
+                if (videoBtn != null) videoBtn.onClick.RemoveListener(SkipIntro);
+            }
             EventManager.OnToolSelected -= ToolSelect;
             EventManager.OnFaultDetect -= FaultDetect;
             EventManager.OnFaultClick -= OnFaultClick;
@@ -200,6 +210,14 @@ namespace CCEPL_CAD
 
         private void Update()
         {
+            if (!splashFinished && _uiRef != null && _uiRef.VideoPanel != null && _uiRef.VideoPanel.gameObject.activeSelf)
+            {
+                if (Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.Space))
+                {
+                    SkipIntro();
+                }
+            }
+
             if (Input.GetKeyDown(KeyCode.N) || Input.GetKeyDown(KeyCode.RightArrow))
             {
                 if (_refManager != null && _refManager.FaultManager != null && _refManager.FaultManager.IsFaultStart && !DirectModelRotatorAndScaler.IsLocked)
@@ -592,10 +610,7 @@ namespace CCEPL_CAD
             SetModesUI(true);
 
             _currentFaultIndex = faultIndex;
-            if (isRestoring)
-            {
-                CustomizedUIBase.Instance?.TriggerFault(faultIndex);
-            }
+            CustomizedUIBase.Instance?.TriggerFault(faultIndex);
             if (_refManager != null && _refManager.FaultManager != null) _refManager.FaultManager.IsFaultStart = true;
             _faultTabs.ForEach(x => x.ResetGraphics());
             var matchingTab = _faultTabs.Find(x => x._faultIndex == faultIndex);
@@ -960,6 +975,57 @@ namespace CCEPL_CAD
             _uiRef.FaultDisplayText.color = Color.blue;
         }
 
+        private void PlayIntroClip(int index)
+        {
+            if (_uiRef == null || _uiRef.VideoPlayer == null || _uiRef.VideoClips == null ||
+                index < 0 || index >= _uiRef.VideoClips.Count) return;
+
+            var clip = _uiRef.VideoClips[index];
+            if (clip == null) return;
+
+            currentClipIndex = index;
+            _uiRef.VideoPlayer.clip = clip;
+            _uiRef.VideoPlayer.aspectRatio = VideoAspectRatio.FitInside;
+
+            // Ensure RenderTexture matches the video clip's native aspect ratio and resolution
+            if (_uiRef.VideoPlayer.targetTexture != null && clip.width > 0 && clip.height > 0)
+            {
+                var rt = _uiRef.VideoPlayer.targetTexture;
+                if (rt.width != (int)clip.width || rt.height != (int)clip.height)
+                {
+                    rt.Release();
+                    rt.width = (int)clip.width;
+                    rt.height = (int)clip.height;
+                    rt.Create();
+                }
+            }
+
+            // Ensure RawImage preserves aspect ratio and fits cleanly inside the screen/panel
+            if (_uiRef.VideoPanel != null)
+            {
+                var rawImage = _uiRef.VideoPanel.GetComponentInChildren<RawImage>();
+                if (rawImage != null && clip.width > 0 && clip.height > 0)
+                {
+                    var fitter = rawImage.GetComponent<AspectRatioFitter>();
+                    if (fitter == null)
+                    {
+                        fitter = rawImage.gameObject.AddComponent<AspectRatioFitter>();
+                    }
+                    fitter.aspectMode = AspectRatioFitter.AspectMode.FitInParent;
+                    fitter.aspectRatio = (float)clip.width / clip.height;
+                }
+            }
+
+            _uiRef.VideoPlayer.Play();
+            _uiRef.VideoPanel.gameObject.SetActive(true);
+        }
+
+        private void SkipIntro()
+        {
+            if (splashFinished) return;
+            VideoPlayeManager(_uiRef.VideoPlayer);
+        }
+
         /// <summary>
         /// Handles the video player end-of-playback event to dismiss the splash video panel.
         /// </summary>
@@ -968,8 +1034,7 @@ namespace CCEPL_CAD
             if (_uiRef.VideoClips.Count > 1 && currentClipIndex == 0)
             {
                 currentClipIndex++;
-                _uiRef.VideoPlayer.clip = _uiRef.VideoClips[currentClipIndex];
-                _uiRef.VideoPlayer.Play();
+                PlayIntroClip(currentClipIndex);
                 return;
             }
 

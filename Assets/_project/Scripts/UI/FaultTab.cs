@@ -20,7 +20,12 @@ namespace CCEPL_CAD
         /// </summary>
         private void OnEnable()
         {
-            FaultBtn.onClick.AddListener(OnFaultClick);
+            if (FaultBtn == null) FaultBtn = GetComponent<Button>();
+            if (FaultBtn != null)
+            {
+                FaultBtn.onClick.RemoveListener(OnFaultClick);
+                FaultBtn.onClick.AddListener(OnFaultClick);
+            }
         }
 
         /// <summary>
@@ -28,7 +33,7 @@ namespace CCEPL_CAD
         /// </summary>
         private void OnDisable()
         {
-            FaultBtn.onClick.RemoveAllListeners();
+            if (FaultBtn != null) FaultBtn.onClick.RemoveListener(OnFaultClick);
         }
 
         /// <summary>
@@ -45,9 +50,7 @@ namespace CCEPL_CAD
         /// </summary>
         void OnFaultClick()
         {
-#if !UNITY_EDITOR
-            return;
-#endif
+            Debug.Log($"[FaultTab] Selected fault index: {_faultIndex}");
             EventManager.OnFaultClick?.Invoke(_faultIndex);
         }
 
