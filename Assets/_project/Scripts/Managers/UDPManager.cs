@@ -335,90 +335,69 @@ namespace CCEPL_CAD
                 EventManager.OnFaultsReceived?.Invoke(jsonString);
 
                 JToken token = JToken.Parse(jsonString);
-                if (token is not JObject parsedObject) return;
-
-                // 1. Check for Command & Fault Triggering (including Hvac.Fault array)
-                bool hasCommand = TryProcessJsonCommand(parsedObject);
-
-                // Check if this payload also contains continuous animation / settings data
-                bool hasSystemSettings = parsedObject.ContainsKey("Hvac") ||
-                                         parsedObject.ContainsKey("Bogie") ||
-                                         parsedObject.ContainsKey("Door") ||
-                                         parsedObject.ContainsKey("Speed") ||
-                                         parsedObject.ContainsKey("Amplitude") ||
-                                         parsedObject.ContainsKey("Boolean") ||
-                                         parsedObject.ContainsKey("Parameters");
-
-                // If it was purely a command/fault packet without any settings, return early
-                if (hasCommand && !hasSystemSettings)
-                {
-                    return;
-                }
-
-                // // 2. Fallback / Process SystemSettings for Slider/Animation Parameters (Speed, Amplitude, Boolean)
-                // SystemSettings targetSettings = null;
-                //
-                // // Check for Root AnimationConfigData structure (case-insensitive)
-                // if (parsedObject.TryGetValue("Hvac", StringComparison.OrdinalIgnoreCase, out JToken hvacToken))
-                // {
-                //     targetSettings = hvacToken.ToObject<SystemSettings>();
-                // }
-                // else if (parsedObject.TryGetValue("Bogie", StringComparison.OrdinalIgnoreCase, out JToken bogieToken))
-                // {
-                //     targetSettings = bogieToken.ToObject<SystemSettings>();
-                // }
-                // else if (parsedObject.TryGetValue("Door", StringComparison.OrdinalIgnoreCase, out JToken doorToken))
-                // {
-                //     targetSettings = doorToken.ToObject<SystemSettings>();
-                // }
-                // else
-                // {
-                //     // Fallback to direct SystemSettings payload
-                //     targetSettings = parsedObject.ToObject<SystemSettings>();
-                // }
-                //
-                // if (targetSettings == null) return;
-                //
-                // _cachedFloatBuffer.Clear();
-                //
-                // ExtractNumericValues(targetSettings.Speed, _cachedFloatBuffer);
-                // ExtractNumericValues(targetSettings.Amplitude, _cachedFloatBuffer);
-                //
-                // if (targetSettings.Boolean != null)
-                // {
-                //     for (int i = 0; i < targetSettings.Boolean.Count; i++)
-                //     {
-                //         var bParam = targetSettings.Boolean[i];
-                //         _cachedFloatBuffer.Add(bParam.Value ? 1.0f : 0.0f);
-                //     }
-                // }
-                //
-                // if (_cachedFloatBuffer.Count > 0)
-                // {
-                //     // Send out a copy to preserve isolation for event listeners
-                //     EventManager.ReceivedUDPData?.Invoke(new List<float>(_cachedFloatBuffer));
-                //     SendString(string.Join(",", _cachedFloatBuffer));
-                // }
-                
                 GenericParameterGroup targetParameters = null;
-                
-                // Check for Root AnimationConfigData structure (case-insensitive)
-                if (parsedObject.TryGetValue("Hvac", StringComparison.OrdinalIgnoreCase, out JToken hvacToken))
+
+                if (token is JArray rootArray)
                 {
-                    targetParameters = hvacToken.ToObject<GenericParameterGroup>();
+                    targetParameters = new GenericParameterGroup
+                    {
+                        Parameters = rootArray.ToObject<List<GenericParameter>>()
+                    };
                 }
-                else if (parsedObject.TryGetValue("Bogie", StringComparison.OrdinalIgnoreCase, out JToken bogieToken))
+                else if (token is JObject parsedObject)
                 {
-                    targetParameters = bogieToken.ToObject<GenericParameterGroup>();
-                }
-                else if (parsedObject.TryGetValue("Door", StringComparison.OrdinalIgnoreCase, out JToken doorToken))
-                {
-                    targetParameters = doorToken.ToObject<GenericParameterGroup>();
-                }
-                else
-                {
-                    // Fallback to direct SystemSettings payload
-                    targetParameters = parsedObject.ToObject<GenericParameterGroup>();
+                    // 1. Check for Command & Fault Triggering (including Hvac.Fault or Door.Fault array)
+                    bool hasCommand = TryProcessJsonCommand(parsedObject);
+
+                    // Check if this payload also contains continuous animation / settings data
+                    bool hasSystemSettings = parsedObject.ContainsKey("Hvac") ||
+                                             parsedObject.ContainsKey("Bogie") ||
+                                             parsedObject.ContainsKey("Door") ||
+                                             parsedObject.ContainsKey("Speed") ||
+                                             parsedObject.ContainsKey("Amplitude") ||
+                                             parsedObject.ContainsKey("Boolean") ||
+                                             parsedObject.ContainsKey("Parameters");
+
+                    // If it was purely a command/fault packet without any settings, return early
+                    if (hasCommand && !hasSystemSettings)
+                    {
+                        return;
+                    }
+
+                    // Check for Root AnimationConfigData structure (case-insensitive)
+                    if (parsedObject.TryGetValue("Hvac", StringComparison.OrdinalIgnoreCase, out JToken hvacToken))
+                    {
+                        if (hvacToken is JArray hvacArr)
+                            targetParameters = new GenericParameterGroup { Parameters = hvacArr.ToObject<List<GenericParameter>>() };
+                        else
+                            targetParameters = hvacToken.ToObject<GenericParameterGroup>();
+                    }
+                    else if (parsedObject.TryGetValue("Bogie", StringComparison.OrdinalIgnoreCase, out JToken bogieToken))
+                    {
+                        if (bogieToken is JArray bogieArr)
+                            targetParameters = new GenericParameterGroup { Parameters = bogieArr.ToObject<List<GenericParameter>>() };
+                        else
+                            targetParameters = bogieToken.ToObject<GenericParameterGroup>();
+                    }
+                    else if (parsedObject.TryGetValue("Door", StringComparison.OrdinalIgnoreCase, out JToken doorToken))
+                    {
+                        if (doorToken is JArray doorArr)
+                            targetParameters = new GenericParameterGroup { Parameters = doorArr.ToObject<List<GenericParameter>>() };
+                        else
+                            targetParameters = doorToken.ToObject<GenericParameterGroup>();
+                    }
+                    else if (parsedObject.TryGetValue("Parameters", StringComparison.OrdinalIgnoreCase, out JToken paramsToken))
+                    {
+                        if (paramsToken is JArray paramsArr)
+                            targetParameters = new GenericParameterGroup { Parameters = paramsArr.ToObject<List<GenericParameter>>() };
+                        else
+                            targetParameters = parsedObject.ToObject<GenericParameterGroup>();
+                    }
+                    else
+                    {
+                        // Fallback to direct GenericParameterGroup payload
+                        try { targetParameters = parsedObject.ToObject<GenericParameterGroup>(); } catch { }
+                    }
                 }
 
                 if (targetParameters == null) return;
@@ -645,9 +624,24 @@ namespace CCEPL_CAD
             {
                 faultArray = directArray;
             }
-            else if (obj.TryGetValue("Hvac", StringComparison.OrdinalIgnoreCase, out JToken hvacToken) && hvacToken is JObject hvacObj)
+            else if (obj.TryGetValue("Door", StringComparison.OrdinalIgnoreCase, out JToken doorToken))
             {
-                if (hvacObj.TryGetValue("Fault", StringComparison.OrdinalIgnoreCase, out JToken hvacFaultToken) && hvacFaultToken is JArray hvacArray)
+                if (doorToken is JArray doorArr)
+                {
+                    faultArray = doorArr;
+                }
+                else if (doorToken is JObject doorObj && doorObj.TryGetValue("Fault", StringComparison.OrdinalIgnoreCase, out JToken doorFaultToken) && doorFaultToken is JArray doorFaultArray)
+                {
+                    faultArray = doorFaultArray;
+                }
+            }
+            else if (obj.TryGetValue("Hvac", StringComparison.OrdinalIgnoreCase, out JToken hvacToken))
+            {
+                if (hvacToken is JArray hvacArr)
+                {
+                    faultArray = hvacArr;
+                }
+                else if (hvacToken is JObject hvacObj && hvacObj.TryGetValue("Fault", StringComparison.OrdinalIgnoreCase, out JToken hvacFaultToken) && hvacFaultToken is JArray hvacArray)
                 {
                     faultArray = hvacArray;
                 }
@@ -664,6 +658,8 @@ namespace CCEPL_CAD
                 if (item is JObject paramObj)
                 {
                     string name = paramObj.Value<string>("Name");
+                    string label = paramObj.Value<string>("Label");
+                    string remark = paramObj.Value<string>("Remark");
                     float val = 0f;
 
                     if (paramObj.TryGetValue("Value", StringComparison.OrdinalIgnoreCase, out JToken valToken))
@@ -677,16 +673,25 @@ namespace CCEPL_CAD
                             val = parsed;
                         }
                     }
+                    if (val == 0f && !string.IsNullOrEmpty(remark))
+                    {
+                        if (float.TryParse(remark, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float rVal))
+                        {
+                            val = rVal;
+                        }
+                    }
 
-                    if (string.Equals(name, "Fault_Code_Trigger", StringComparison.OrdinalIgnoreCase))
+                    bool Match(string id) => string.Equals(name, id, StringComparison.OrdinalIgnoreCase) || string.Equals(label, id, StringComparison.OrdinalIgnoreCase);
+
+                    if (Match("Fault_Code_Trigger"))
                     {
                         faultCode = Mathf.RoundToInt(val);
                     }
-                    else if (string.Equals(name, "Fault_Cause_Trigger", StringComparison.OrdinalIgnoreCase))
+                    else if (Match("Fault_Cause_Trigger"))
                     {
                         faultCause = Mathf.RoundToInt(val);
                     }
-                    else if (string.Equals(name, "Fault_Command_Action", StringComparison.OrdinalIgnoreCase))
+                    else if (Match("Fault_Command_Action"))
                     {
                         faultCommand = Mathf.RoundToInt(val);
                     }
@@ -694,7 +699,7 @@ namespace CCEPL_CAD
             }
 
             // Command Action: 0 = Idle, 1 = Trigger, 2 = Reset
-            if (faultCommand == 1) // Trigger Fault
+            if (faultCommand == 1 || (faultCommand != 2 && faultCode > 0)) // Trigger Fault
             {
                 if (faultCode > 0)
                 {
@@ -704,8 +709,8 @@ namespace CCEPL_CAD
                         _lastFaultCodeTrigger = faultCode;
                         Debug.Log($"[UDPManager] LabVIEW Fault Trigger Received -> Fault Code: {faultCode} (Cause: {faultCause})");
                         EventManager.RequestTriggerFault?.Invoke(faultCode);
+                        return true;
                     }
-                    return true;
                 }
             }
             else if (faultCommand == 2) // Reset Fault
