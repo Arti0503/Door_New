@@ -24,8 +24,8 @@ namespace CCEPL_CAD
         [Header("Step Telemetry Settings (to LabVIEW)")]
         [SerializeField] internal StepSendFormat _stepSendFormat = StepSendFormat.JSON;
         [SerializeField] private bool _sendFaultStartedAck = true;
-        [SerializeField] private bool _enableContinuousTelemetry = true;
-        [SerializeField] private float _telemetryStreamInterval = 0.15f;
+        [SerializeField] private bool _enableContinuousTelemetry = false;
+        [SerializeField] private float _telemetryStreamInterval = 1.0f;
         [SerializeField] private bool _sendFeedbackOnReceive = true;
 
         private UdpClient _receiver;
@@ -459,7 +459,7 @@ namespace CCEPL_CAD
                         DecodeNonJsonPacket(message);
                     }
                 }
-                else if (_sendFeedbackOnReceive && !_isFaultTelemetryActive)
+                else if (_sendFeedbackOnReceive)
                 {
                     string snapshot;
                     lock (_telemetryLock)
@@ -567,6 +567,7 @@ namespace CCEPL_CAD
                     Debug.LogError($"[UDPManager] Error processing generic parameters in UI: {uiEx.Message}\n{uiEx.StackTrace}");
                 }
 
+                bool emittedStateTelemetry = false;
                 if (targetParameters.Parameters.Count > 0)
                 {
                     GenericParameter FindParam(string identifier)
@@ -601,6 +602,7 @@ namespace CCEPL_CAD
                                 _lastFaultCommandAction = 1;
                                 _lastFaultCodeTrigger = faultCode;
                                 Debug.Log($"[UDPManager] LabVIEW Fault Trigger Received -> Fault Code: {faultCode} (Cause: {faultCause})");
+                                emittedStateTelemetry = true;
                                 EventManager.RequestTriggerFault?.Invoke(faultCode);
                             }
                         }
@@ -614,6 +616,7 @@ namespace CCEPL_CAD
                             Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
                             var resetAck = new FaultResetPayload();
                             SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                            emittedStateTelemetry = true;
                             EventManager.RequestResetFault?.Invoke();
                         }
                     }
@@ -633,9 +636,21 @@ namespace CCEPL_CAD
                     }
                 }
 
-                if (_sendFeedbackOnReceive && !_isFaultTelemetryActive && _postResetBurstRemaining == 0)
+                if (_sendFeedbackOnReceive && !emittedStateTelemetry)
                 {
-                    SendTelemetryToDS3D("idle");
+                    string snapshot;
+                    lock (_telemetryLock)
+                    {
+                        snapshot = _cachedTelemetryJson;
+                    }
+                    if (!string.IsNullOrEmpty(snapshot))
+                    {
+                        SendString(snapshot, false);
+                    }
+                    else
+                    {
+                        SendTelemetryToDS3D("idle");
+                    }
                 }
                 
             }
