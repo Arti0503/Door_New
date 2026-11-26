@@ -146,8 +146,12 @@ namespace CCEPL_CAD
             EventManager.RequestSkipStep += HandleSkipRequest;
             EventManager.ModelSwitch += ModelSwitch;
 
-            _uiRef.SkipFaultStepBtn.gameObject.SetActive(RefManager.Instance.FaultManager.Modes == Modes.Easy);
-            _uiRef.BackStepBtn.gameObject.SetActive(RefManager.Instance.FaultManager.Modes == Modes.Easy);
+            if (_refManager != null && _refManager.FaultManager != null)
+            {
+                bool isEasy = _refManager.FaultManager.Modes == Modes.Easy;
+                if (_uiRef.SkipFaultStepBtn != null) _uiRef.SkipFaultStepBtn.gameObject.SetActive(isEasy);
+                if (_uiRef.BackStepBtn != null) _uiRef.BackStepBtn.gameObject.SetActive(isEasy);
+            }
 
             HideRemovedControlButtons();
             Init();
@@ -720,9 +724,13 @@ namespace CCEPL_CAD
         /// </summary>
         void WrongToolSelected()
         {
+            if (_refManager == null || _refManager.FaultManager == null || !_refManager.FaultManager.IsFaultStart) return;
+            if (_faultAnimation != null && _faultAnimation.IsActive()) return;
+
             EventManager.OnLogMessage?.Invoke("Wrong tool selected. Please select a right tool.", true);
             _faultMistakes++;
             UpdateMistakeCounterUI();
+            EventManager.OnMistakeAccomplished?.Invoke(_currentFaultIndex, StepPerform + 1, _faultSteps.Count, _faultMistakes, "Wrong tool selected");
             if (StepPerform >= 0 && StepPerform < _wrongAttemptsPerStep.Count)
             {
                 _wrongAttemptsPerStep[StepPerform]++;
@@ -744,6 +752,7 @@ namespace CCEPL_CAD
         void SkipCurrentStep(bool isSkipped = false)
         {
             if (StepPerform < 0 || StepPerform >= _faultSteps.Count) return;
+            if (_faultAnimation != null && _faultAnimation.IsActive()) return;
 
             _tools.ForEach(x => x.ResetSelection(true));
 

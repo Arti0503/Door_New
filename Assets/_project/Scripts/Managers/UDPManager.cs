@@ -24,10 +24,14 @@ namespace CCEPL_CAD
         [Header("Step Telemetry Settings (to LabVIEW)")]
         [SerializeField] internal StepSendFormat _stepSendFormat = StepSendFormat.JSON;
         [SerializeField] private bool _sendFaultStartedAck = true;
+        [SerializeField] private bool _enableContinuousTelemetry = true;
+        [SerializeField] private float _telemetryStreamInterval = 0.15f;
+        [SerializeField] private bool _sendFeedbackOnReceive = true;
 
         private UdpClient _receiver;
         private UdpClient _sender;
         private Thread _receiveThread;
+        private Thread _streamThread;
         private volatile bool _isRunning;
 
         private readonly ConcurrentQueue<byte[]> _messageQueue = new();
@@ -37,6 +41,22 @@ namespace CCEPL_CAD
         private string _lastReceivedMessage = string.Empty;
         private readonly List<float> _cachedFloatBuffer = new(64);
 
+        [Header("Telemetry State ('Unity INPUTS from DS3D')")]
+        private int _activeFaultCode = 0;
+        private int _currentStepNumber = 0;
+        private int _totalSteps = 0;
+        private int _wrongAttempts = 0;
+        private int _stepAccomplished = 0;
+        private int _faultCompleted = 0;
+        private int _faultSubmitStatus = 0;
+        private string _mistakeReasonSummary = string.Empty;
+        private string _stepsAttemptsSummary = "0";
+        private bool _isResetting = false;
+        private volatile bool _isFaultTelemetryActive = false;
+        private int _postResetBurstRemaining = 0;
+        private readonly object _telemetryLock = new();
+        private string _cachedTelemetryJson = string.Empty;
+
         #region Unity Lifecycle
 
         /// <summary>
@@ -45,6 +65,7 @@ namespace CCEPL_CAD
         private void Awake()
         {
             Application.runInBackground = true;
+            RefreshTelemetrySnapshot("idle");
         }
 
         /// <summary>
@@ -54,6 +75,7 @@ namespace CCEPL_CAD
         {
             EventManager.SubmitFault += SubmitFault;
             EventManager.OnStepAccomplished += HandleStepAccomplished;
+            EventManager.OnMistakeAccomplished += HandleMistakeAccomplished;
             EventManager.OnFaultFinished += HandleFaultFinished;
             EventManager.OnFaultStarted += HandleFaultStarted;
             EventManager.ResetAnimation += HandleReset;
@@ -67,6 +89,7 @@ namespace CCEPL_CAD
         {
             EventManager.SubmitFault -= SubmitFault;
             EventManager.OnStepAccomplished -= HandleStepAccomplished;
+            EventManager.OnMistakeAccomplished -= HandleMistakeAccomplished;
             EventManager.OnFaultFinished -= HandleFaultFinished;
             EventManager.OnFaultStarted -= HandleFaultStarted;
             EventManager.ResetAnimation -= HandleReset;
@@ -117,15 +140,7 @@ namespace CCEPL_CAD
                 _receiver.Client.ReceiveTimeout = 1000;
 
                 // Sender Setup
-                _sender = new UdpClient();
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-                try
-                {
-                    const int SIO_UDP_CONNRESET = -1744830452; // 0x9800000C
-                    _sender.Client.IOControl(SIO_UDP_CONNRESET, new byte[] { 0 }, new byte[] { 0 });
-                }
-                catch { }
-#endif
+                _sender = CreateSenderSocket();
 
                 _isRunning = true;
                 _receiveThread = new Thread(ReceiveLoop)
@@ -135,11 +150,54 @@ namespace CCEPL_CAD
                 };
                 _receiveThread.Start();
 
+                _streamThread = new Thread(StreamLoop)
+                {
+                    IsBackground = true,
+                    Name = "UDP_Telemetry_Stream_Thread"
+                };
+                _streamThread.Start();
+
                 Debug.Log($"[UDPManager] Started. Listening: {_listenPort} | Target: {_remoteIP}:{_remotePort}");
             }
             catch (Exception ex)
             {
                 Debug.LogError($"[UDPManager] Start Failed: {ex.Message}");
+            }
+        }
+
+        private UdpClient CreateSenderSocket()
+        {
+            var client = new UdpClient();
+#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+            try
+            {
+                const int SIO_UDP_CONNRESET = -1744830452; // 0x9800000C
+                client.Client.IOControl(SIO_UDP_CONNRESET, new byte[] { 0 }, new byte[] { 0 });
+            }
+            catch { }
+#endif
+            return client;
+        }
+
+        private void ReinitializeSender()
+        {
+            lock (_endpointLock)
+            {
+                try
+                {
+                    _sender?.Close();
+                }
+                catch { }
+
+                try
+                {
+                    _sender = CreateSenderSocket();
+                    Debug.Log("[UDPManager] Sender socket re-initialized successfully.");
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[UDPManager] Failed to reinitialize sender socket: {ex.Message}");
+                }
             }
         }
 
@@ -162,6 +220,11 @@ namespace CCEPL_CAD
                     _receiveThread.Join(200);
                 }
 
+                if (_streamThread != null && _streamThread.IsAlive)
+                {
+                    _streamThread.Join(200);
+                }
+
                 Debug.Log("[UDPManager] Stopped.");
             }
             catch (Exception ex)
@@ -173,6 +236,7 @@ namespace CCEPL_CAD
                 _receiver = null;
                 _sender = null;
                 _receiveThread = null;
+                _streamThread = null;
             }
         }
 
@@ -197,16 +261,20 @@ namespace CCEPL_CAD
                     {
                         if (_autoUpdateRemoteIPFromSender && senderEndPoint.Address != null)
                         {
-                            lock (_endpointLock)
+                            var addr = senderEndPoint.Address;
+                            if (addr.IsIPv4MappedToIPv6)
                             {
-                                var addr = senderEndPoint.Address;
-                                if (addr.IsIPv4MappedToIPv6)
+                                addr = addr.MapToIPv4();
+                            }
+
+                            if (!addr.Equals(IPAddress.Any) && !addr.Equals(IPAddress.IPv6Any) && !addr.Equals(IPAddress.None))
+                            {
+                                lock (_endpointLock)
                                 {
-                                    addr = addr.MapToIPv4();
-                                }
-                                if (!_remoteEndPoint.Address.Equals(addr))
-                                {
-                                    _remoteEndPoint = new IPEndPoint(addr, _remotePort);
+                                    if (!_remoteEndPoint.Address.Equals(addr))
+                                    {
+                                        _remoteEndPoint = new IPEndPoint(addr, _remotePort);
+                                    }
                                 }
                             }
                         }
@@ -218,12 +286,72 @@ namespace CCEPL_CAD
                 {
                     // Expected on socket timeout or close/shutdown
                 }
+                catch (ThreadAbortException)
+                {
+                    break;
+                }
                 catch (Exception ex)
                 {
                     if (_isRunning)
                     {
                         Debug.LogError($"[UDPManager] Receive Thread Error: {ex.Message}");
                     }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Background streaming thread that continuously sends fault telemetry while a fault procedure is active.
+        /// Ensures LabVIEW reads consistent state across the full procedure without timeout/empty gaps.
+        /// </summary>
+        private void StreamLoop()
+        {
+            while (_isRunning)
+            {
+                try
+                {
+                    if (_enableContinuousTelemetry)
+                    {
+                        string payloadToSend = null;
+                        lock (_telemetryLock)
+                        {
+                            if (_isFaultTelemetryActive)
+                            {
+                                payloadToSend = _cachedTelemetryJson;
+                            }
+                            else if (_postResetBurstRemaining > 0)
+                            {
+                                _postResetBurstRemaining--;
+                                payloadToSend = _cachedTelemetryJson;
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(payloadToSend))
+                        {
+                            SendString(payloadToSend, false);
+                        }
+                    }
+                }
+                catch (ThreadAbortException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (_isRunning)
+                    {
+                        Debug.LogWarning($"[UDPManager] Stream loop warning: {ex.Message}");
+                    }
+                }
+
+                try
+                {
+                    int sleepMs = Mathf.Clamp((int)(_telemetryStreamInterval * 1000f), 50, 1000);
+                    Thread.Sleep(sleepMs);
+                }
+                catch (ThreadAbortException)
+                {
+                    break;
                 }
             }
         }
@@ -249,15 +377,20 @@ namespace CCEPL_CAD
         private void SubmitFault(byte[] data)
         {
             if (data == null || data.Length == 0) return;
-            SendString(string.Join(",", data));
+            _faultSubmitStatus = 1;
+            _stepsAttemptsSummary = string.Join(",", data);
+            SendString(_stepsAttemptsSummary);
+            SendTelemetryToDS3D("fault_submitted");
         }
 
         /// <summary>
-        /// Sends an ASCII encoded string message to the configured remote UDP endpoint.
+        /// Sends a UTF-8 encoded string message to the configured remote UDP endpoint.
         /// </summary>
-        public void SendString(string message)
+        public void SendString(string message) => SendString(message, true);
+
+        private void SendString(string message, bool logMessage)
         {
-            if (string.IsNullOrEmpty(message) || _sender == null) return;
+            if (string.IsNullOrEmpty(message)) return;
 
             try
             {
@@ -265,19 +398,27 @@ namespace CCEPL_CAD
 
                 lock (_endpointLock)
                 {
-                    if (_remoteEndPoint != null)
+                    if (_sender != null && _remoteEndPoint != null)
                     {
                         _sender.Send(data, data.Length, _remoteEndPoint);
                     }
                 }
 
-                Debug.Log($"[UDPManager] SENT -> {message}");
+                if (logMessage)
+                {
+                    Debug.Log($"[UDPManager] SENT -> {message}");
+                }
             }
             catch (SocketException sex)
             {
-                if (sex.ErrorCode != 10054)
+                if (sex.ErrorCode != 10054 && sex.ErrorCode != 10040)
                 {
                     Debug.LogWarning($"[UDPManager] Socket warning ({sex.ErrorCode}): {sex.Message}");
+                }
+
+                if (sex.ErrorCode == 10038 || sex.ErrorCode == 10050 || sex.ErrorCode == 10051)
+                {
+                    ReinitializeSender();
                 }
             }
             catch (Exception ex)
@@ -300,20 +441,35 @@ namespace CCEPL_CAD
             try
             {
                 string message = Encoding.UTF8.GetString(data).Trim();
+                if (string.IsNullOrEmpty(message)) return;
 
-                if (string.IsNullOrEmpty(message) || message == _lastReceivedMessage)
-                    return;
-
+                bool isDuplicate = (message == _lastReceivedMessage);
                 _lastReceivedMessage = message;
-                Debug.Log($"[UDPManager] Received -> {message}");
 
-                if (message[0] == '{' || message[0] == '[')
+                if (!isDuplicate)
                 {
-                    DecodeJsonPacket(message);
+                    Debug.Log($"[UDPManager] Received -> {message}");
+
+                    if (message[0] == '{' || message[0] == '[')
+                    {
+                        DecodeJsonPacket(message);
+                    }
+                    else
+                    {
+                        DecodeNonJsonPacket(message);
+                    }
                 }
-                else
+                else if (_sendFeedbackOnReceive && !_isFaultTelemetryActive)
                 {
-                    DecodeNonJsonPacket(message);
+                    string snapshot;
+                    lock (_telemetryLock)
+                    {
+                        snapshot = _cachedTelemetryJson;
+                    }
+                    if (!string.IsNullOrEmpty(snapshot))
+                    {
+                        SendString(snapshot, false);
+                    }
                 }
             }
             catch (Exception ex)
@@ -400,12 +556,18 @@ namespace CCEPL_CAD
                     }
                 }
 
-                if (targetParameters == null) return;
-                EventManager.ReceivedGenericParameters?.Invoke(targetParameters);
-                SendString(JsonConvert.SerializeObject(targetParameters));
-                
-                
-                if (targetParameters.Parameters != null && targetParameters.Parameters.Count > 0)
+                if (targetParameters == null || targetParameters.Parameters == null) return;
+
+                try
+                {
+                    EventManager.ReceivedGenericParameters?.Invoke(targetParameters);
+                }
+                catch (Exception uiEx)
+                {
+                    Debug.LogError($"[UDPManager] Error processing generic parameters in UI: {uiEx.Message}\n{uiEx.StackTrace}");
+                }
+
+                if (targetParameters.Parameters.Count > 0)
                 {
                     GenericParameter FindParam(string identifier)
                     {
@@ -450,9 +612,9 @@ namespace CCEPL_CAD
                             _lastFaultCommandAction = 2;
                             _lastFaultCodeTrigger = 0;
                             Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
-                            EventManager.RequestResetFault?.Invoke();
                             var resetAck = new FaultResetPayload();
                             SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                            EventManager.RequestResetFault?.Invoke();
                         }
                     }
                     else if (faultCommand == 0) // Idle
@@ -469,6 +631,11 @@ namespace CCEPL_CAD
                         Debug.Log("[UDPManager] LabVIEW Fault Skip Step Received -> Executing Skip");
                         EventManager.RequestSkipStep?.Invoke();
                     }
+                }
+
+                if (_sendFeedbackOnReceive && !_isFaultTelemetryActive && _postResetBurstRemaining == 0)
+                {
+                    SendTelemetryToDS3D("idle");
                 }
                 
             }
@@ -502,10 +669,9 @@ namespace CCEPL_CAD
                 else if (cmd == "reset" || cmd == "reset_fault" || cmd == "stop")
                 {
                     Debug.Log("[UDPManager] Resetting Fault from JSON command");
-                    HandleReset();
-                    EventManager.RequestResetFault?.Invoke();
                     var resetAck = new FaultResetPayload();
                     SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                    EventManager.RequestResetFault?.Invoke();
                     return true;
                 }
                 else if (cmd == "skip" || cmd == "skip_step" || cmd == "next" || cmd == "next_step")
@@ -720,9 +886,9 @@ namespace CCEPL_CAD
                     _lastFaultCommandAction = 2;
                     _lastFaultCodeTrigger = 0;
                     Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
-                    EventManager.RequestResetFault?.Invoke();
                     var resetAck = new FaultResetPayload();
                     SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                    EventManager.RequestResetFault?.Invoke();
                 }
                 return true;
             }
@@ -806,9 +972,9 @@ namespace CCEPL_CAD
             if (lower == "reset" || lower == "reset_fault")
             {
                 Debug.Log("[UDPManager] Detected Raw Reset Command");
-                EventManager.RequestResetFault?.Invoke();
                 var resetAck = new FaultResetPayload();
                 SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                EventManager.RequestResetFault?.Invoke();
                 return;
             }
             // if (lower == "compression_on" || lower == "highlights_on" || lower == "compression_1")
@@ -882,8 +1048,114 @@ namespace CCEPL_CAD
         
         #region Telemetry & Step Progress Handlers
 
+        private string RefreshTelemetrySnapshot(string eventName)
+        {
+            var list = new List<TelemetryParameterItem>
+            {
+                new TelemetryParameterItem { Name = "Active_Fault_Code", Label = "Active Fault Scenario Code", Unit = "Code", DataType = "Integer", Value = _activeFaultCode, Remark = "Active fault (0 = idle)" },
+                new TelemetryParameterItem { Name = "Current_Step_Number", Label = "Current Step Number", Unit = "Step", DataType = "Integer", Value = _currentStepNumber, Remark = "Current completed step" },
+                new TelemetryParameterItem { Name = "Total_Steps", Label = "Total Steps in Procedure", Unit = "Steps", DataType = "Integer", Value = _totalSteps, Remark = "Total steps in fault" },
+                new TelemetryParameterItem { Name = "Wrong_Attempts", Label = "Wrong Tool Attempts Counter", Unit = "Count", DataType = "Integer", Value = _wrongAttempts, Remark = "Mistakes counter" },
+                new TelemetryParameterItem { Name = "Step_Accomplished_Status", Label = "Step Accomplished Status", Unit = "Status", DataType = "Boolean", Value = _stepAccomplished, Remark = "0: In progress, 1: Done" },
+                new TelemetryParameterItem { Name = "Step_Accomplished", Label = "Step Accomplished Status", Unit = "State", DataType = "Boolean", Value = _stepAccomplished, Remark = "Alias" },
+                new TelemetryParameterItem { Name = "Fault_Completed_Status", Label = "Fault Procedure Finished Flag", Unit = "Status", DataType = "Boolean", Value = _faultCompleted, Remark = "0: Active, 1: Finished" },
+                new TelemetryParameterItem { Name = "Fault_Completed", Label = "Fault Procedure Finished Flag", Unit = "State", DataType = "Boolean", Value = _faultCompleted, Remark = "Alias" }
+            };
+
+            for (int code = 101; code <= 116; code++)
+            {
+                int isActive = (_activeFaultCode == code) ? 1 : 0;
+                list.Add(new TelemetryParameterItem
+                {
+                    Name = $"Fault_{code}_Status",
+                    Label = $"Fault {code} Status",
+                    Unit = "D/S",
+                    DataType = "Boolean",
+                    Value = isActive,
+                    Remark = isActive == 1 ? "Active" : "Inactive"
+                });
+            }
+
+            if (_activeFaultCode > 116)
+            {
+                list.Add(new TelemetryParameterItem
+                {
+                    Name = $"Fault_{_activeFaultCode}_Status",
+                    Label = $"Fault {_activeFaultCode} Status",
+                    Unit = "D/S",
+                    DataType = "Boolean",
+                    Value = 1,
+                    Remark = "Active"
+                });
+            }
+
+            list.Add(new TelemetryParameterItem { Name = "Fault_Submit_Status", Label = "Repaired Fault Submit Status", Unit = "D/S", DataType = "Boolean", Value = _faultSubmitStatus, Remark = "0: In Progress, 1: Submitted" });
+            list.Add(new TelemetryParameterItem { Name = "Download_Fault_Status_Online", Label = "Download Fault Status Online", Unit = "D/S", DataType = "Boolean", Value = _faultSubmitStatus, Remark = "0: In Progress, 1: Submitted" });
+            list.Add(new TelemetryParameterItem { Name = "Step_Mistake_Reason_Summary", Label = "Step Mistake Summary Payload", Unit = "Telemetry", DataType = "String", Value = string.IsNullOrEmpty(_mistakeReasonSummary) ? "0" : _mistakeReasonSummary, Remark = "Mistake details" });
+            list.Add(new TelemetryParameterItem { Name = "Steps_Attempts_Summary", Label = "Steps Attempts Summary Payload", Unit = "Telemetry", DataType = "String", Value = string.IsNullOrEmpty(_stepsAttemptsSummary) ? "0" : _stepsAttemptsSummary, Remark = "Step attempts summary" });
+            list.Add(new TelemetryParameterItem { Name = "Telemetry_Send", Label = "Telemetry Send Sync", Unit = "String", DataType = "String", Value = eventName, Remark = "Sync event" });
+            list.Add(new TelemetryParameterItem { Name = "Telemetry_Event", Label = "Telemetry Event Name", Unit = "String", DataType = "String", Value = eventName, Remark = "fault_started/mistake_occurred/step_accomplished/fault_completed" });
+
+            var payload = new DS3DTelemetryGroup { Parameters = list };
+            string json = JsonConvert.SerializeObject(payload, Formatting.None);
+            lock (_telemetryLock)
+            {
+                _cachedTelemetryJson = json;
+            }
+            return json;
+        }
+
+        private void SendTelemetryToDS3D(string eventName)
+        {
+            string json = RefreshTelemetrySnapshot(eventName);
+            SendString(json);
+        }
+
+        private void HandleMistakeAccomplished(int faultCode, int stepNumber, int totalSteps, int totalMistakes, string reason)
+        {
+            _activeFaultCode = faultCode;
+            _totalSteps = totalSteps;
+            _wrongAttempts = totalMistakes;
+            _stepAccomplished = 0;
+            _mistakeReasonSummary = reason ?? string.Empty;
+
+            if (_stepSendFormat == StepSendFormat.JSON || _stepSendFormat == StepSendFormat.Both)
+            {
+                var payload = new MistakeProgressPayload
+                {
+                    @event = "mistake_occurred",
+                    fault_code = faultCode,
+                    step_number = stepNumber,
+                    total_steps = totalSteps,
+                    total_mistakes = totalMistakes,
+                    wrong_attempts = totalMistakes,
+                    status = "mistake",
+                    reason = reason,
+                    is_fault_completed = false,
+                    compression_highlights = false,
+                    arrows_active = false
+                };
+                string json = JsonConvert.SerializeObject(payload, Formatting.None);
+                Debug.Log($"[UDPManager] Live mistake sent to LabVIEW: {json}");
+                SendString(json);
+            }
+
+            SendTelemetryToDS3D("mistake_occurred");
+        }
+
         private void HandleStepAccomplished(int faultCode, int stepNumber, int totalSteps, bool isFaultCompleted)
         {
+            int mistakes = (RefManager.Instance != null && RefManager.Instance.UIManager != null)
+                ? RefManager.Instance.UIManager.FaultMistakes
+                : _wrongAttempts;
+
+            _activeFaultCode = faultCode;
+            _currentStepNumber = stepNumber;
+            _totalSteps = totalSteps;
+            _wrongAttempts = mistakes;
+            _stepAccomplished = 1;
+            _faultCompleted = isFaultCompleted ? 1 : 0;
+
             if (_stepSendFormat == StepSendFormat.RawNumber || _stepSendFormat == StepSendFormat.Both)
             {
                 SendString(stepNumber.ToString());
@@ -897,6 +1169,8 @@ namespace CCEPL_CAD
                     fault_code = faultCode,
                     step_number = stepNumber,
                     total_steps = totalSteps,
+                    total_mistakes = mistakes,
+                    wrong_attempts = mistakes,
                     status = "success",
                     is_fault_completed = isFaultCompleted,
                     compression_highlights = isFaultCompleted,
@@ -905,10 +1179,19 @@ namespace CCEPL_CAD
                 string json = JsonConvert.SerializeObject(payload, Formatting.None);
                 SendString(json);
             }
+
+            SendTelemetryToDS3D("step_accomplished");
         }
 
         private void HandleFaultFinished(int faultCode, int totalSteps, int totalMistakes)
         {
+            _activeFaultCode = faultCode;
+            _currentStepNumber = totalSteps;
+            _totalSteps = totalSteps;
+            _wrongAttempts = totalMistakes;
+            _stepAccomplished = 1;
+            _faultCompleted = 1;
+
             var payload = new FaultCompletedPayload
             {
                 @event = "fault_completed",
@@ -916,35 +1199,86 @@ namespace CCEPL_CAD
                 status = "success",
                 total_steps = totalSteps,
                 total_mistakes = totalMistakes,
+                wrong_attempts = totalMistakes,
                 is_fault_completed = true,
                 compression_highlights = true,
                 arrows_active = true
             };
             string json = JsonConvert.SerializeObject(payload, Formatting.None);
             SendString(json);
+
+            SendTelemetryToDS3D("fault_completed");
         }
 
         private void HandleFaultStarted(int faultCode, int totalSteps)
         {
-            if (!_sendFaultStartedAck) return;
+            _activeFaultCode = faultCode;
+            _currentStepNumber = 0;
+            _totalSteps = totalSteps;
+            _wrongAttempts = 0;
+            _stepAccomplished = 0;
+            _faultCompleted = 0;
+            _faultSubmitStatus = 0;
+            _mistakeReasonSummary = string.Empty;
+            _stepsAttemptsSummary = "0";
 
-            var payload = new FaultStartedPayload
+            lock (_telemetryLock)
             {
-                @event = "fault_started",
-                fault_code = faultCode,
-                total_steps = totalSteps,
-                status = "started",
-                compression_highlights = false,
-                arrows_active = false
-            };
-            string json = JsonConvert.SerializeObject(payload, Formatting.None);
-            SendString(json);
+                _postResetBurstRemaining = 0;
+                _isFaultTelemetryActive = true;
+            }
+
+            if (_sendFaultStartedAck)
+            {
+                var payload = new FaultStartedPayload
+                {
+                    @event = "fault_started",
+                    fault_code = faultCode,
+                    total_steps = totalSteps,
+                    total_mistakes = 0,
+                    wrong_attempts = 0,
+                    status = "started",
+                    compression_highlights = false,
+                    arrows_active = false
+                };
+                string json = JsonConvert.SerializeObject(payload, Formatting.None);
+                SendString(json);
+            }
+
+            SendTelemetryToDS3D("fault_started");
         }
         
         private void HandleReset()
         {
-            _lastFaultCommandAction = 0;
-            _lastFaultCodeTrigger = 0;
+            if (_isResetting) return;
+            try
+            {
+                _isResetting = true;
+                _lastFaultCommandAction = 0;
+                _lastFaultCodeTrigger = 0;
+                _activeFaultCode = 0;
+                _currentStepNumber = 0;
+                _totalSteps = 0;
+                _wrongAttempts = 0;
+                _stepAccomplished = 0;
+                _faultCompleted = 0;
+                _faultSubmitStatus = 0;
+                _mistakeReasonSummary = string.Empty;
+                _stepsAttemptsSummary = "0";
+
+                lock (_telemetryLock)
+                {
+                    _isFaultTelemetryActive = false;
+                    _postResetBurstRemaining = 5;
+                }
+
+                EventManager.OnLogMessage?.Invoke("Fault has been reset", false);
+                SendTelemetryToDS3D("fault_reset");
+            }
+            finally
+            {
+                _isResetting = false;
+            }
         }
 
         #endregion

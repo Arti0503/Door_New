@@ -31,6 +31,7 @@ namespace CCEPL_CAD
         
         // LabVIEW Telemetry & Remote Control
         public static Action<int, int, int, bool> OnStepAccomplished; // (faultCode, stepNumber, totalSteps, isFaultCompleted)
+        public static Action<int, int, int, int, string> OnMistakeAccomplished; // (faultCode, stepNumber, totalSteps, totalMistakes, reason)
         public static Action<int, int, int> OnFaultFinished; // (faultCode, totalSteps, totalMistakes)
         public static Action<int, int> OnFaultStarted; // (faultCode, totalSteps)
         public static Action<int> RequestTriggerFault; // (faultCode)

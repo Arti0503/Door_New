@@ -14,12 +14,30 @@ namespace CCEPL_CAD.Models
     }
 
     [Serializable]
+    public class MistakeProgressPayload
+    {
+        public string @event = "mistake_occurred";
+        public int fault_code;
+        public int step_number;
+        public int total_steps;
+        public int total_mistakes;
+        public int wrong_attempts;
+        public string status = "mistake";
+        public string reason = string.Empty;
+        public bool is_fault_completed = false;
+        public bool compression_highlights = false;
+        public bool arrows_active = false;
+    }
+
+    [Serializable]
     public class StepProgressPayload
     {
         public string @event = "step_completed";
         public int fault_code;
         public int step_number;
         public int total_steps;
+        public int total_mistakes;
+        public int wrong_attempts;
         public string status = "success";
         public bool is_fault_completed;
         public bool compression_highlights;
@@ -34,6 +52,7 @@ namespace CCEPL_CAD.Models
         public string status = "success";
         public int total_steps;
         public int total_mistakes;
+        public int wrong_attempts;
         public bool is_fault_completed = true;
         public bool compression_highlights = true;
         public bool arrows_active = true;
@@ -45,6 +64,8 @@ namespace CCEPL_CAD.Models
         public string @event = "fault_started";
         public int fault_code;
         public int total_steps;
+        public int total_mistakes = 0;
+        public int wrong_attempts = 0;
         public string status = "started";
         public bool compression_highlights = false;
         public bool arrows_active = false;
@@ -564,6 +585,7 @@ namespace CCEPL_CAD.Models
         public float Value;
         public string Remark;
 
+        [JsonIgnore]
         public int AsInt
         {
             get
@@ -577,6 +599,7 @@ namespace CCEPL_CAD.Models
             }
         }
 
+        [JsonIgnore]
         public bool AsBool
         {
             get
@@ -591,6 +614,7 @@ namespace CCEPL_CAD.Models
             }
         }
 
+        [JsonIgnore]
         public float AsFloat
         {
             get
@@ -608,6 +632,23 @@ namespace CCEPL_CAD.Models
     public class GenericParameterGroup
     {
         public List<GenericParameter> Parameters;
+    }
+
+    [Serializable]
+    public class TelemetryParameterItem
+    {
+        public string Name;
+        public string Label;
+        public string Unit;
+        public string DataType;
+        public object Value;
+        public string Remark;
+    }
+
+    [Serializable]
+    public class DS3DTelemetryGroup
+    {
+        public List<TelemetryParameterItem> Parameters;
     }
 
     [Serializable]
