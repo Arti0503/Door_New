@@ -26,7 +26,7 @@ namespace CCEPL_CAD
         [SerializeField] private bool _sendFaultStartedAck = true;
         [SerializeField] private bool _enableContinuousTelemetry = false;
         [SerializeField] private float _telemetryStreamInterval = 1.0f;
-        [SerializeField] private bool _sendFeedbackOnReceive = true;
+        [SerializeField] private bool _sendFeedbackOnReceive = false;
 
         private UdpClient _receiver;
         private UdpClient _sender;
@@ -379,8 +379,8 @@ namespace CCEPL_CAD
             if (data == null || data.Length == 0) return;
             _faultSubmitStatus = 1;
             _stepsAttemptsSummary = string.Join(",", data);
-            SendString(_stepsAttemptsSummary);
             SendTelemetryToDS3D("fault_submitted");
+            SendString(_stepsAttemptsSummary);
         }
 
         /// <summary>
@@ -592,8 +592,8 @@ namespace CCEPL_CAD
                     int faultSkip = faultSkipParam != null ? faultSkipParam.AsInt : 0;
 
                     // Command Action: 0 = Idle, 1 = Trigger, 2 = Reset
-                    // If faultCommand == 1 OR if faultCode > 0 changed, trigger fault
-                    if (faultCommand == 1 || (faultCommand != 2 && faultCode > 0))
+                    // Also trigger if faultCode > 0 changed even if Command is 0 (matching HVAC)
+                    if (faultCommand == 1 || (faultCode > 0 && _lastFaultCodeTrigger != faultCode && faultCommand != 2))
                     {
                         if (faultCode > 0)
                         {
@@ -607,17 +607,17 @@ namespace CCEPL_CAD
                             }
                         }
                     }
-                    else if (faultCommand == 2 || (faultCommand == 0 && faultCode == 0 && _lastFaultCodeTrigger != 0)) // Reset Fault
+                    else if (faultCommand == 2) // Reset Fault
                     {
                         if (_lastFaultCommandAction != 2)
                         {
                             _lastFaultCommandAction = 2;
                             _lastFaultCodeTrigger = 0;
                             Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
-                            var resetAck = new FaultResetPayload();
-                            SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
                             emittedStateTelemetry = true;
                             EventManager.RequestResetFault?.Invoke();
+                            var resetAck = new FaultResetPayload();
+                            SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
                         }
                     }
                     else if (faultCommand == 0) // Idle
@@ -684,9 +684,9 @@ namespace CCEPL_CAD
                 else if (cmd == "reset" || cmd == "reset_fault" || cmd == "stop")
                 {
                     Debug.Log("[UDPManager] Resetting Fault from JSON command");
+                    EventManager.RequestResetFault?.Invoke();
                     var resetAck = new FaultResetPayload();
                     SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
-                    EventManager.RequestResetFault?.Invoke();
                     return true;
                 }
                 else if (cmd == "skip" || cmd == "skip_step" || cmd == "next" || cmd == "next_step")
@@ -901,9 +901,9 @@ namespace CCEPL_CAD
                     _lastFaultCommandAction = 2;
                     _lastFaultCodeTrigger = 0;
                     Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
+                    EventManager.RequestResetFault?.Invoke();
                     var resetAck = new FaultResetPayload();
                     SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
-                    EventManager.RequestResetFault?.Invoke();
                 }
                 return true;
             }
@@ -987,9 +987,9 @@ namespace CCEPL_CAD
             if (lower == "reset" || lower == "reset_fault")
             {
                 Debug.Log("[UDPManager] Detected Raw Reset Command");
+                EventManager.RequestResetFault?.Invoke();
                 var resetAck = new FaultResetPayload();
                 SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
-                EventManager.RequestResetFault?.Invoke();
                 return;
             }
             // if (lower == "compression_on" || lower == "highlights_on" || lower == "compression_1")
@@ -1133,6 +1133,7 @@ namespace CCEPL_CAD
             _wrongAttempts = totalMistakes;
             _stepAccomplished = 0;
             _mistakeReasonSummary = reason ?? string.Empty;
+            SendTelemetryToDS3D("mistake_occurred");
 
             if (_stepSendFormat == StepSendFormat.JSON || _stepSendFormat == StepSendFormat.Both)
             {
@@ -1154,8 +1155,6 @@ namespace CCEPL_CAD
                 Debug.Log($"[UDPManager] Live mistake sent to LabVIEW: {json}");
                 SendString(json);
             }
-
-            SendTelemetryToDS3D("mistake_occurred");
         }
 
         private void HandleStepAccomplished(int faultCode, int stepNumber, int totalSteps, bool isFaultCompleted)
@@ -1170,6 +1169,7 @@ namespace CCEPL_CAD
             _wrongAttempts = mistakes;
             _stepAccomplished = 1;
             _faultCompleted = isFaultCompleted ? 1 : 0;
+            SendTelemetryToDS3D("step_accomplished");
 
             if (_stepSendFormat == StepSendFormat.RawNumber || _stepSendFormat == StepSendFormat.Both)
             {
@@ -1194,8 +1194,6 @@ namespace CCEPL_CAD
                 string json = JsonConvert.SerializeObject(payload, Formatting.None);
                 SendString(json);
             }
-
-            SendTelemetryToDS3D("step_accomplished");
         }
 
         private void HandleFaultFinished(int faultCode, int totalSteps, int totalMistakes)
@@ -1206,6 +1204,7 @@ namespace CCEPL_CAD
             _wrongAttempts = totalMistakes;
             _stepAccomplished = 1;
             _faultCompleted = 1;
+            SendTelemetryToDS3D("fault_completed");
 
             var payload = new FaultCompletedPayload
             {
@@ -1221,8 +1220,6 @@ namespace CCEPL_CAD
             };
             string json = JsonConvert.SerializeObject(payload, Formatting.None);
             SendString(json);
-
-            SendTelemetryToDS3D("fault_completed");
         }
 
         private void HandleFaultStarted(int faultCode, int totalSteps)
@@ -1243,24 +1240,23 @@ namespace CCEPL_CAD
                 _isFaultTelemetryActive = true;
             }
 
-            if (_sendFaultStartedAck)
-            {
-                var payload = new FaultStartedPayload
-                {
-                    @event = "fault_started",
-                    fault_code = faultCode,
-                    total_steps = totalSteps,
-                    total_mistakes = 0,
-                    wrong_attempts = 0,
-                    status = "started",
-                    compression_highlights = false,
-                    arrows_active = false
-                };
-                string json = JsonConvert.SerializeObject(payload, Formatting.None);
-                SendString(json);
-            }
-
             SendTelemetryToDS3D("fault_started");
+
+            if (!_sendFaultStartedAck) return;
+
+            var payload = new FaultStartedPayload
+            {
+                @event = "fault_started",
+                fault_code = faultCode,
+                total_steps = totalSteps,
+                total_mistakes = 0,
+                wrong_attempts = 0,
+                status = "started",
+                compression_highlights = false,
+                arrows_active = false
+            };
+            string json = JsonConvert.SerializeObject(payload, Formatting.None);
+            SendString(json);
         }
         
         private void HandleReset()

@@ -3092,7 +3092,7 @@ MonoBehaviour:
   _sendFaultStartedAck: 1
   _enableContinuousTelemetry: 0
   _telemetryStreamInterval: 1
-  _sendFeedbackOnReceive: 1
+  _sendFeedbackOnReceive: 0
 --- !u!4 &399080772
 Transform:
   m_ObjectHideFlags: 0
