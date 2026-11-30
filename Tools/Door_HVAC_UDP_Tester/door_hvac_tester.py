@@ -19,8 +19,21 @@ import time
 import tkinter as tk
 from dataclasses import dataclass, field
 from datetime import datetime
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any, Callable
+
+from excel_bridge import (
+    DEFAULT_DOOR_EXCEL,
+    DEFAULT_HVAC_EXCEL,
+    ExcelRow,
+    ExcelSyncWorker,
+    ExcelWorkbookSnapshot,
+    build_excel_output_payload,
+    coerce_typed_value,
+    compute_excel_input_updates,
+    openpyxl_available,
+    read_excel_tables,
+)
 
 DEFAULT_DOOR_EXE = r"C:\Github_Projects\Door_New\Builds\Door_Windows\DS3D_Door.exe"
 DEFAULT_HVAC_EXE = r"C:\Github_Projects\DS3D_HVAC_new\Builds_new\Windows Build V6\DS3D_HVAC.exe"
@@ -307,16 +320,39 @@ class UdpBridge:
 
 
 class SimulatorResponsePane(ttk.Frame):
-    """Reusable side-by-side pane showing live state, packet feed, JSON, and table."""
+    """Reusable side-by-side pane showing live state, packet feed, JSON, table, and Excel sync."""
 
-    def __init__(self, parent: tk.Misc, title: str, accent_color: str) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        pane_key: str,
+        title: str,
+        accent_color: str,
+        default_excel_path: str = "",
+        send_excel_payload_cb: Callable[[str, dict[str, Any], str], None] | None = None,
+        excel_worker: ExcelSyncWorker | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.pane_key = pane_key
         self.title = title
         self.accent_color = accent_color
+        self._send_excel_payload_cb = send_excel_payload_cb
+        self._excel_worker = excel_worker
         self.records: list[CaptureRecord] = []
         self._auto_follow = tk.BooleanVar(value=True)
         self._badge_var = tk.StringVar(value="STANDBY")
         self._stats_var = tk.StringVar(value="RX: 0  |  PARAM: 0  |  EVENT: 0")
+
+        self._excel_path_var = tk.StringVar(value=default_excel_path)
+        has_excel = bool(default_excel_path and os.path.isfile(default_excel_path))
+        self._watch_excel_var = tk.BooleanVar(value=has_excel)
+        self._autowrite_excel_var = tk.BooleanVar(value=has_excel)
+        self._excel_status_var = tk.StringVar(
+            value="Ready (click Load or Save Excel to sync)" if has_excel else "Select workbook (.xlsx)"
+        )
+        self.excel_snapshot: ExcelWorkbookSnapshot | None = None
+        self._excel_mtime: float = 0.0
+        self._pending_in_cells: dict[tuple[int, int], Any] = {}
 
         self._metric_vars = {
             "Fault": tk.StringVar(value="-"),
@@ -327,6 +363,8 @@ class SimulatorResponsePane(ttk.Frame):
             "Event": tk.StringVar(value="-"),
         }
         self._build_ui()
+        if has_excel and openpyxl_available():
+            self.load_excel(silent=True)
 
     def _build_ui(self) -> None:
         container = tk.Frame(self, bg=PALETTE["panel"], highlightbackground=PALETTE["border"], highlightthickness=1)
@@ -368,15 +406,17 @@ class SimulatorResponsePane(ttk.Frame):
             tk.Label(card, text=label, bg=PALETTE["card"], fg=PALETTE["muted"], font=("Segoe UI", 8)).pack(anchor="w")
             tk.Label(card, textvariable=var, bg=PALETTE["card"], fg=PALETTE["fg"], font=("Consolas", 10, "bold")).pack(anchor="w")
 
-        # Sub-tabs: Feed+JSON | Parameters Table | Raw Log
+        # Sub-tabs: Feed+JSON | Parameters Table | Excel Sync | Raw Log
         nb = ttk.Notebook(container)
         nb.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
 
         feed_tab = tk.Frame(nb, bg=PALETTE["panel"])
         table_tab = tk.Frame(nb, bg=PALETTE["panel"])
+        excel_tab = tk.Frame(nb, bg=PALETTE["panel"])
         raw_tab = tk.Frame(nb, bg=PALETTE["panel"])
         nb.add(feed_tab, text="Feed & JSON")
         nb.add(table_tab, text="Parameters Table")
+        nb.add(excel_tab, text="Excel Sync")
         nb.add(raw_tab, text="Raw Log")
 
         # Feed Tab
@@ -435,6 +475,9 @@ class SimulatorResponsePane(ttk.Frame):
         self._tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 0), pady=4)
         tree_scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 4), pady=4)
         self._tree.tag_configure("active", background="#1f3a2e", foreground="#a6f3b8")
+
+        # Excel Sync Tab
+        self._build_excel_tab(excel_tab)
 
         # Raw Log Tab
         self._raw_log = scrolledtext.ScrolledText(
@@ -506,6 +549,254 @@ class SimulatorResponsePane(ttk.Frame):
             tags = ("active",) if is_active else ()
             self._tree.insert("", tk.END, values=(idx, name, val, dtype, remark), tags=tags)
 
+    def _build_excel_tab(self, parent: tk.Frame) -> None:
+        path_row = tk.Frame(parent, bg=PALETTE["panel"], padx=4, pady=4)
+        path_row.pack(fill=tk.X)
+        tk.Label(path_row, text="Excel:", bg=PALETTE["panel"], fg=PALETTE["muted"]).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Entry(
+            path_row, textvariable=self._excel_path_var, bg=PALETTE["bg"], fg=PALETTE["fg"],
+            font=("Consolas", 8), relief=tk.FLAT,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        for lbl, cmd in [
+            ("...", self._browse_excel),
+            ("Load", lambda: self.load_excel(silent=False)),
+            ("Open File", self._open_excel_file),
+        ]:
+            tk.Button(
+                path_row, text=lbl, command=cmd, bg=PALETTE["card"], fg=PALETTE["fg"],
+                relief=tk.FLAT, padx=6, cursor="hand2",
+            ).pack(side=tk.LEFT, padx=2)
+
+        ctl_row = tk.Frame(parent, bg=PALETTE["panel"], padx=4, pady=2)
+        ctl_row.pack(fill=tk.X)
+        for text, var in [
+            ("Watch Save -> Send :9000", self._watch_excel_var),
+            ("Auto-Write :5005 -> Excel", self._autowrite_excel_var),
+        ]:
+            tk.Checkbutton(
+                ctl_row, text=text, variable=var, bg=PALETTE["panel"], fg=PALETTE["fg"],
+                selectcolor=PALETTE["card"], activebackground=PALETTE["panel"], activeforeground=PALETTE["fg"],
+            ).pack(side=tk.LEFT, padx=(0, 8))
+
+        act_row = tk.Frame(parent, bg=PALETTE["panel"], padx=4, pady=2)
+        act_row.pack(fill=tk.X)
+        for text, cmd, bg in [
+            ("Send Excel -> :9000", self.send_excel_output_now, "#1f4d2e"),
+            ("Save Out Edits -> .xlsx & Send", self.save_output_edits_to_excel, "#1f375c"),
+            ("Write RX -> .xlsx", self.flush_rx_to_excel, PALETTE["card"]),
+        ]:
+            tk.Button(
+                act_row, text=text, command=cmd, bg=bg, fg=PALETTE["fg"],
+                relief=tk.FLAT, padx=8, pady=2, cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(0, 4))
+
+        tk.Label(
+            parent, textvariable=self._excel_status_var, bg=PALETTE["panel"], fg=PALETTE["param"],
+            font=("Consolas", 8), anchor="w", padx=6,
+        ).pack(fill=tk.X, pady=(2, 2))
+
+        ex_split = ttk.PanedWindow(parent, orient=tk.HORIZONTAL)
+        ex_split.pack(fill=tk.BOTH, expand=True, padx=4, pady=(0, 4))
+
+        out_frame = tk.Frame(ex_split, bg=PALETTE["panel"])
+        tk.Label(
+            out_frame, text="OUTPUT TO DS3D (Double-click Value to edit)",
+            bg=PALETTE["card"], fg=self.accent_color, font=("Segoe UI", 8, "bold"), anchor="w", padx=6, pady=3,
+        ).pack(fill=tk.X)
+        self._ex_out_tree = ttk.Treeview(out_frame, columns=("row", "var", "unit", "val"), show="headings")
+        for col, h, w in [("row", "Row", 40), ("var", "Variable", 145), ("unit", "Unit", 70), ("val", "Value", 60)]:
+            self._ex_out_tree.heading(col, text=h)
+            self._ex_out_tree.column(col, width=w, anchor="w" if col in ("var", "unit") else "center")
+        out_sc = ttk.Scrollbar(out_frame, orient=tk.VERTICAL, command=self._ex_out_tree.yview)
+        self._ex_out_tree.configure(yscrollcommand=out_sc.set)
+        self._ex_out_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        out_sc.pack(side=tk.RIGHT, fill=tk.Y)
+        self._ex_out_tree.bind("<Double-1>", self._on_edit_output_cell)
+
+        in_frame = tk.Frame(ex_split, bg=PALETTE["panel"])
+        tk.Label(
+            in_frame, text="Unity INPUTS from DS3D (Live <- :5005)",
+            bg=PALETTE["card"], fg=PALETTE["event"], font=("Segoe UI", 8, "bold"), anchor="w", padx=6, pady=3,
+        ).pack(fill=tk.X)
+        self._ex_in_tree = ttk.Treeview(in_frame, columns=("row", "var", "val"), show="headings")
+        for col, h, w in [("row", "Row", 40), ("var", "Variable", 165), ("val", "Value", 95)]:
+            self._ex_in_tree.heading(col, text=h)
+            self._ex_in_tree.column(col, width=w, anchor="w" if col == "var" else "center")
+        in_sc = ttk.Scrollbar(in_frame, orient=tk.VERTICAL, command=self._ex_in_tree.yview)
+        self._ex_in_tree.configure(yscrollcommand=in_sc.set)
+        self._ex_in_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        in_sc.pack(side=tk.RIGHT, fill=tk.Y)
+        self._ex_in_tree.tag_configure("active", background="#1f3a2e", foreground="#a6f3b8")
+
+        ex_split.add(out_frame, weight=1)
+        ex_split.add(in_frame, weight=1)
+
+    def _browse_excel(self) -> None:
+        path = filedialog.askopenfilename(
+            title=f"Select {self.pane_key} Excel Workbook",
+            filetypes=[("Excel Workbook", "*.xlsx"), ("All Files", "*.*")],
+        )
+        if path:
+            self._excel_path_var.set(path)
+            self.load_excel(silent=False)
+
+    def _open_excel_file(self) -> None:
+        path = self._excel_path_var.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showerror("Excel Not Found", f"File does not exist:\n{path}")
+            return
+        if sys.platform == "win32":
+            os.startfile(path)  # type: ignore[attr-defined]
+
+    def load_excel(self, silent: bool = False) -> bool:
+        path = self._excel_path_var.get().strip()
+        if not openpyxl_available():
+            self._excel_status_var.set("openpyxl not installed (pip install openpyxl)")
+            return False
+        if not os.path.isfile(path):
+            self._excel_status_var.set(f"Excel not found: {os.path.basename(path)}")
+            if not silent:
+                messagebox.showerror("Excel Not Found", f"File does not exist:\n{path}")
+            return False
+        try:
+            snap = read_excel_tables(path)
+            self.excel_snapshot = snap
+            self._excel_mtime = snap.mtime
+            self._refresh_excel_trees()
+            self._excel_status_var.set(
+                f"Loaded {os.path.basename(path)} [{snap.sheet_name}]: "
+                f"{len(snap.output_rows)} OUT rows, {len(snap.input_rows)} IN rows"
+            )
+            return True
+        except Exception as exc:
+            self._excel_status_var.set(f"Excel read error: {exc}")
+            if not silent:
+                messagebox.showerror("Excel Load Error", str(exc))
+            return False
+
+    def _refresh_excel_trees(self) -> None:
+        if self.excel_snapshot is None:
+            return
+        self._ex_out_tree.delete(*self._ex_out_tree.get_children())
+        for row in self.excel_snapshot.output_rows:
+            self._ex_out_tree.insert("", tk.END, iid=f"out_{row.row}", values=(row.row, row.name, row.unit, row.value))
+
+        self._ex_in_tree.delete(*self._ex_in_tree.get_children())
+        for row in self.excel_snapshot.input_rows:
+            val_disp = "0" if row.value is None else row.value
+            active = str(val_disp) not in ("0", "0.0", "", "idle", "fault_reset")
+            tags = ("active",) if active else ()
+            self._ex_in_tree.insert("", tk.END, iid=f"in_{row.row}", values=(row.row, row.name, val_disp), tags=tags)
+
+    def _on_edit_output_cell(self, _event: tk.Event[Any] | None = None) -> None:
+        if self.excel_snapshot is None:
+            return
+        sel = self._ex_out_tree.selection()
+        if not sel:
+            return
+        row_num = int(sel[0].replace("out_", ""))
+        target_row = next((r for r in self.excel_snapshot.output_rows if r.row == row_num), None)
+        if target_row is None:
+            return
+        new_str = simpledialog.askstring(
+            f"Edit {self.pane_key} OUTPUT TO DS3D",
+            f"Row {target_row.row}: {target_row.name} ({target_row.datatype})\n{target_row.remark}\n\nNew Value:",
+            initialvalue=str(target_row.value),
+            parent=self,
+        )
+        if new_str is None:
+            return
+        target_row.value = coerce_typed_value(new_str, target_row.datatype)
+        self._refresh_excel_trees()
+        self._excel_status_var.set(f"Edited {target_row.name}={target_row.value} (click 'Send Excel' or 'Save Out Edits')")
+
+    def send_excel_output_now(self) -> None:
+        if self.excel_snapshot is None and not self.load_excel(silent=False):
+            return
+        if self.excel_snapshot is None or self._send_excel_payload_cb is None:
+            return
+        payload = build_excel_output_payload(self.excel_snapshot.output_rows)
+        name = os.path.basename(self.excel_snapshot.filepath)
+        self._send_excel_payload_cb(self.pane_key, payload, f"Excel {name} ({len(payload['Parameters'])} vars)")
+
+    def save_output_edits_to_excel(self) -> None:
+        if self.excel_snapshot is None or self._excel_worker is None:
+            return
+        updates = {
+            (r.row, self.excel_snapshot.output_value_col): coerce_typed_value(r.value, r.datatype)
+            for r in self.excel_snapshot.output_rows
+        }
+        self._excel_worker.enqueue(self.excel_snapshot.filepath, self.excel_snapshot.sheet_name, updates)
+        self._excel_status_var.set(f"Saving {len(updates)} OUTPUT values to {os.path.basename(self.excel_snapshot.filepath)}...")
+        self.send_excel_output_now()
+
+    def apply_rx_to_excel(self, rec: CaptureRecord) -> None:
+        if self.excel_snapshot is None:
+            return
+        updates = compute_excel_input_updates(self.excel_snapshot.input_rows, rec.kind, rec.param_map, rec.snapshot)
+        if not updates:
+            return
+        for row in self.excel_snapshot.input_rows:
+            if row.name in updates:
+                row.value = updates[row.name]
+                self._pending_in_cells[(row.row, self.excel_snapshot.input_value_col)] = row.value
+        self._refresh_excel_trees()
+        if self._autowrite_excel_var.get() and self._excel_worker is not None:
+            self.flush_rx_to_excel()
+
+    def flush_rx_to_excel(self) -> None:
+        if self.excel_snapshot is None or self._excel_worker is None:
+            return
+        if not self._pending_in_cells:
+            for row in self.excel_snapshot.input_rows:
+                self._pending_in_cells[(row.row, self.excel_snapshot.input_value_col)] = (
+                    0 if row.value is None else row.value
+                )
+        self._excel_worker.enqueue(
+            self.excel_snapshot.filepath,
+            self.excel_snapshot.sheet_name,
+            dict(self._pending_in_cells),
+        )
+        self._excel_status_var.set(f"Writing telemetry to {os.path.basename(self.excel_snapshot.filepath)}...")
+
+    def check_excel_file_changed(self) -> None:
+        if not self._watch_excel_var.get() or self._excel_worker is None:
+            return
+        path = self._excel_path_var.get().strip()
+        if not os.path.isfile(path):
+            return
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return
+        if mtime <= self._excel_mtime + 1e-4:
+            return
+        written = self._excel_worker.get_last_written_mtime(path)
+        if written is not None and abs(mtime - written) < 0.05:
+            self._excel_mtime = mtime
+            return
+        if self.load_excel(silent=True):
+            self._excel_status_var.set(f"Excel save detected ({os.path.basename(path)}) -> Sending to :9000")
+            self.send_excel_output_now()
+
+    def handle_excel_write_done(self, filepath: str, new_mtime: float | None, error: str | None) -> None:
+        cur = self._excel_path_var.get().strip()
+        if not cur or os.path.abspath(cur) != os.path.abspath(filepath):
+            return
+        if error == "LOCKED":
+            self._excel_status_var.set(
+                f"{os.path.basename(filepath)} is open in MS Excel (pending write; close Excel & click Write RX)"
+            )
+            return
+        if error:
+            self._excel_status_var.set(f"Excel write error: {error}")
+            return
+        if new_mtime is not None:
+            self._excel_mtime = new_mtime
+            self._pending_in_cells.clear()
+            ts = datetime.now().strftime("%H:%M:%S")
+            self._excel_status_var.set(f"Synced to {os.path.basename(filepath)} @ {ts}")
+
     def _on_select_packet(self, _event: tk.Event[Any] | None = None) -> None:
         sel = self._listbox.curselection()
         if not sel:
@@ -549,6 +840,7 @@ class DoorHvacTesterApp:
         self.root.configure(bg=PALETTE["bg"])
 
         self.bridge = UdpBridge()
+        self.excel_worker = ExcelSyncWorker()
         self.active_proc: subprocess.Popen[bytes] | None = None
         self.active_proc_target: str | None = None
 
@@ -573,6 +865,7 @@ class DoorHvacTesterApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(40, self._poll_rx_queue)
+        self.root.after(400, self._poll_excel_watchers)
 
     def _configure_styles(self) -> None:
         style = ttk.Style()
@@ -675,6 +968,7 @@ class DoorHvacTesterApp:
             ("Skip Step (Skip=1)", self._send_skip_step, "#3d3316"),
             ("Reset Fault (Cmd=2)", self._send_reset, "#522525"),
             ("Auto Parity Sequence", self._run_auto_sequence, "#1f375c"),
+            ("Send Active Excel", lambda: self._active_pane().send_excel_output_now(), "#2e4b3c"),
         ]
         for text, cmd, bg in actions:
             tk.Button(
@@ -697,8 +991,24 @@ class DoorHvacTesterApp:
         panes = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         panes.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
 
-        self.door_pane = SimulatorResponsePane(panes, "DOOR (DS3D_Door)", PALETTE["door"])
-        self.hvac_pane = SimulatorResponsePane(panes, "HVAC (DS3D_HVAC)", PALETTE["hvac"])
+        self.door_pane = SimulatorResponsePane(
+            panes,
+            pane_key="Door",
+            title="DOOR (DS3D_Door)",
+            accent_color=PALETTE["door"],
+            default_excel_path=DEFAULT_DOOR_EXCEL,
+            send_excel_payload_cb=self._send_excel_payload,
+            excel_worker=self.excel_worker,
+        )
+        self.hvac_pane = SimulatorResponsePane(
+            panes,
+            pane_key="HVAC",
+            title="HVAC (DS3D_HVAC)",
+            accent_color=PALETTE["hvac"],
+            default_excel_path=DEFAULT_HVAC_EXCEL,
+            send_excel_payload_cb=self._send_excel_payload,
+            excel_worker=self.excel_worker,
+        )
         panes.add(self.door_pane, weight=1)
         panes.add(self.hvac_pane, weight=1)
 
@@ -881,6 +1191,24 @@ class DoorHvacTesterApp:
         for delay_ms, fn in steps:
             self.root.after(delay_ms, fn)
 
+    def _send_excel_payload(self, pane_key: str, payload_obj: dict[str, Any], label: str) -> None:
+        if self.target_var.get() != pane_key:
+            self.target_var.set(pane_key)
+            self._on_target_changed()
+        self._send_json_dict(payload_obj, label)
+
+    def _poll_excel_watchers(self) -> None:
+        self.door_pane.check_excel_file_changed()
+        self.hvac_pane.check_excel_file_changed()
+        try:
+            while True:
+                fp, new_mtime, err = self.excel_worker.done_queue.get_nowait()
+                self.door_pane.handle_excel_write_done(fp, new_mtime, err)
+                self.hvac_pane.handle_excel_write_done(fp, new_mtime, err)
+        except queue.Empty:
+            pass
+        self.root.after(400, self._poll_excel_watchers)
+
     def _poll_rx_queue(self) -> None:
         try:
             while True:
@@ -908,7 +1236,9 @@ class DoorHvacTesterApp:
                     event_keys=parsed["event_keys"],
                     snapshot=parsed["snapshot"],
                 )
-                self._active_pane().add_record(rec)
+                pane = self._active_pane()
+                pane.add_record(rec)
+                pane.apply_rx_to_excel(rec)
                 self.status_var.set(f"RX from {addr[0]}:{addr[1]} [{target}] -> {parsed['summary']}")
         except queue.Empty:
             pass
@@ -955,6 +1285,7 @@ class DoorHvacTesterApp:
 
     def on_close(self) -> None:
         self._stop_running_app()
+        self.excel_worker.stop()
         self.bridge.stop()
         self.root.destroy()
 
@@ -1024,6 +1355,53 @@ def run_self_test() -> int:
     )
     assert "Fault_118_Status" in diff and "wrong_attempts" in diff
 
+    # Excel read/write verification on temporary copies of DoorNew.xlsx & HVACNew.xlsx
+    import shutil
+    import tempfile
+    from excel_bridge import write_excel_cells
+
+    for name, src_xl, min_out, fault_code_exp in [
+        ("Door", DEFAULT_DOOR_EXCEL, 15, 105),
+        ("HVAC", DEFAULT_HVAC_EXCEL, 40, 104),
+    ]:
+        if os.path.isfile(src_xl):
+            fd, tmp_xl = tempfile.mkstemp(prefix=f"selftest_{name}_", suffix=".xlsx")
+            os.close(fd)
+            try:
+                shutil.copyfile(src_xl, tmp_xl)
+                snap = read_excel_tables(tmp_xl)
+                assert len(snap.output_rows) >= min_out, f"{name} OUT rows={len(snap.output_rows)}"
+                assert len(snap.input_rows) >= 20, f"{name} IN rows={len(snap.input_rows)}"
+                payload = build_excel_output_payload(snap.output_rows)
+                assert any(p["Name"] == "Fault_Code_Trigger" for p in payload["Parameters"])
+
+                sim_param = parse_telemetry_packet(json.dumps({
+                    "Parameters": [
+                        {"Name": "Active_Fault_Code", "Value": fault_code_exp},
+                        {"Name": "Current_Step_Number", "Value": 2},
+                        {"Name": "Total_Steps", "Value": 13},
+                        {"Name": "Wrong_Attempts", "Value": 1},
+                        {"Name": "Step_Accomplished_Status", "Value": 1},
+                        {"Name": f"Fault_{fault_code_exp}_Status", "Value": 1},
+                        {"Name": "Telemetry_Event", "Value": "step_accomplished"},
+                    ]
+                }).encode("utf-8"))
+                updates = compute_excel_input_updates(snap.input_rows, "PARAM", sim_param["param_map"], sim_param["snapshot"])
+                cell_map = {
+                    (r.row, snap.input_value_col): updates[r.name]
+                    for r in snap.input_rows if r.name in updates
+                }
+                write_excel_cells(tmp_xl, snap.sheet_name, cell_map)
+                re_snap = read_excel_tables(tmp_xl)
+                by_name = {r.name: r.value for r in re_snap.input_rows}
+                assert by_name["Active_Fault_Code"] == fault_code_exp
+                assert by_name["Current_Step_Number"] == 2
+                assert by_name["Wrong_Attempts"] == 1
+                assert by_name["Telemetry_Event"] == "step_accomplished"
+            finally:
+                if os.path.exists(tmp_xl):
+                    os.remove(tmp_xl)
+
     # GUI smoke instantiation with safe teardown
     root = tk.Tk()
     root.withdraw()
@@ -1032,6 +1410,10 @@ def run_self_test() -> int:
     app.door_pane.add_record(make_rec("Door", p_dp))
     app.hvac_pane.add_record(make_rec("HVAC", parse_telemetry_packet(hvac_param_bytes)))
     assert len(app.door_pane.records) == 1 and len(app.hvac_pane.records) == 1
+    if os.path.isfile(DEFAULT_DOOR_EXCEL):
+        assert app.door_pane.excel_snapshot is not None
+    if os.path.isfile(DEFAULT_HVAC_EXCEL):
+        assert app.hvac_pane.excel_snapshot is not None
     app.on_close()
     print("SELF_TEST_PASS=True")
     return 0
