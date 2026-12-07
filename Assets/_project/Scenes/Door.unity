@@ -3090,6 +3090,7 @@ MonoBehaviour:
   _autoUpdateRemoteIPFromSender: 1
   _stepSendFormat: 0
   _sendFaultStartedAck: 1
+  _sendFullParametersTelemetry: 0
   _enableContinuousTelemetry: 0
   _telemetryStreamInterval: 1
   _sendFeedbackOnReceive: 0

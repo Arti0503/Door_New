@@ -302,11 +302,31 @@ def compute_excel_input_updates(
                 updates["Step_Accomplished"] = 1
             if "Fault_Completed" in names:
                 updates["Fault_Completed"] = 1
+            if "Current_Step_Number" in names and "Current_Step_Number" not in updates and isinstance(snapshot.get("total_steps"), int):
+                updates["Current_Step_Number"] = snapshot["total_steps"]
         elif evt == "fault_started":
+            if "Current_Step_Number" in names:
+                updates["Current_Step_Number"] = 0
             if "Step_Accomplished" in names:
                 updates["Step_Accomplished"] = 0
             if "Fault_Completed" in names:
                 updates["Fault_Completed"] = 0
+            if "Fault_Submit_Status" in names:
+                updates["Fault_Submit_Status"] = 0
+            if "Steps_Attempts_Summary" in names:
+                updates["Steps_Attempts_Summary"] = "0"
+        return updates
+
+    if kind == "RAW" and snapshot:
+        raw_text = str(snapshot.get("raw_text", "")).strip()
+        tokens = [t.strip() for t in raw_text.split(",") if t.strip()]
+        if tokens and all(t.isdigit() for t in tokens):
+            if "Fault_Submit_Status" in names:
+                updates["Fault_Submit_Status"] = 1
+            if "Steps_Attempts_Summary" in names:
+                updates["Steps_Attempts_Summary"] = raw_text
+            if "Telemetry_Event" in names:
+                updates["Telemetry_Event"] = "fault_submitted"
 
     return updates
 

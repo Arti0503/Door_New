@@ -111,7 +111,7 @@ def parse_telemetry_packet(raw_bytes: bytes) -> dict[str, Any]:
             "param_items": [],
             "param_map": {},
             "event_keys": [],
-            "snapshot": {},
+            "snapshot": {"raw_text": text} if text else {},
         }
 
     pretty = json.dumps(obj, indent=2, ensure_ascii=False)
@@ -1398,6 +1398,25 @@ def run_self_test() -> int:
                 assert by_name["Current_Step_Number"] == 2
                 assert by_name["Wrong_Attempts"] == 1
                 assert by_name["Telemetry_Event"] == "step_accomplished"
+
+                # Compact EVENT-only flow (Option A: Door single-packet telemetry)
+                for pkt in (
+                    json.dumps({"event": "fault_started", "fault_code": fault_code_exp, "total_steps": 7, "total_mistakes": 0, "wrong_attempts": 0}).encode("utf-8"),
+                    json.dumps({"event": "step_completed", "fault_code": fault_code_exp, "step_number": 3, "total_steps": 7, "total_mistakes": 1, "wrong_attempts": 1}).encode("utf-8"),
+                    json.dumps({"event": "fault_completed", "fault_code": fault_code_exp, "total_steps": 7, "total_mistakes": 1, "wrong_attempts": 1}).encode("utf-8"),
+                    b"0,1,0,0,0,0,0",
+                ):
+                    parsed_ev = parse_telemetry_packet(pkt)
+                    ev_updates = compute_excel_input_updates(snap.input_rows, parsed_ev["kind"], parsed_ev["param_map"], parsed_ev["snapshot"])
+                    ev_cells = {(r.row, snap.input_value_col): ev_updates[r.name] for r in snap.input_rows if r.name in ev_updates}
+                    write_excel_cells(tmp_xl, snap.sheet_name, ev_cells)
+                ev_snap = {r.name: r.value for r in read_excel_tables(tmp_xl).input_rows}
+                assert ev_snap["Active_Fault_Code"] == fault_code_exp
+                assert ev_snap["Current_Step_Number"] == 7
+                assert ev_snap["Fault_Completed"] == 1
+                assert ev_snap["Fault_Submit_Status"] == 1
+                assert ev_snap["Steps_Attempts_Summary"] == "0,1,0,0,0,0,0"
+                assert ev_snap["Telemetry_Event"] == "fault_submitted"
             finally:
                 if os.path.exists(tmp_xl):
                     os.remove(tmp_xl)

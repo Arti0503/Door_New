@@ -24,6 +24,7 @@ namespace CCEPL_CAD
         [Header("Step Telemetry Settings (to LabVIEW)")]
         [SerializeField] internal StepSendFormat _stepSendFormat = StepSendFormat.JSON;
         [SerializeField] private bool _sendFaultStartedAck = true;
+        [SerializeField] private bool _sendFullParametersTelemetry = false;
         [SerializeField] private bool _enableContinuousTelemetry = false;
         [SerializeField] private float _telemetryStreamInterval = 1.0f;
         [SerializeField] private bool _sendFeedbackOnReceive = false;
@@ -480,6 +481,7 @@ namespace CCEPL_CAD
 
         private int _lastFaultCommandAction = 0;
         private int _lastFaultCodeTrigger = 0;
+        private int _lastFaultSkipTrigger = 0;
 		
         /// <summary>
         /// Parses JSON formatted subsystem configuration data, extracts speeds, amplitudes, and booleans, and broadcasts them via events.
@@ -629,11 +631,12 @@ namespace CCEPL_CAD
                         }
                     }
 
-                    if (faultSkip == 1)
+                    if (faultSkip == 1 && _lastFaultSkipTrigger != 1)
                     {
                         Debug.Log("[UDPManager] LabVIEW Fault Skip Step Received -> Executing Skip");
                         EventManager.RequestSkipStep?.Invoke();
                     }
+                    _lastFaultSkipTrigger = faultSkip;
                 }
 
                 if (_sendFeedbackOnReceive && !emittedStateTelemetry)
@@ -1123,7 +1126,10 @@ namespace CCEPL_CAD
         private void SendTelemetryToDS3D(string eventName)
         {
             string json = RefreshTelemetrySnapshot(eventName);
-            SendString(json);
+            if (_sendFullParametersTelemetry)
+            {
+                SendString(json);
+            }
         }
 
         private void HandleMistakeAccomplished(int faultCode, int stepNumber, int totalSteps, int totalMistakes, string reason)
@@ -1267,6 +1273,7 @@ namespace CCEPL_CAD
                 _isResetting = true;
                 _lastFaultCommandAction = 0;
                 _lastFaultCodeTrigger = 0;
+                _lastFaultSkipTrigger = 0;
                 _activeFaultCode = 0;
                 _currentStepNumber = 0;
                 _totalSteps = 0;
