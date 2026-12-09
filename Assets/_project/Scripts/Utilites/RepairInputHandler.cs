@@ -1,5 +1,4 @@
 using UnityEngine;
-using UnityEngine.EventSystems;
 
 namespace CCEPL_CAD
 {
@@ -63,14 +62,7 @@ namespace CCEPL_CAD
         /// </summary>
         public static bool IsPointerOverUI()
         {
-            if (EventSystem.current == null) return false;
-
-            if (Input.touchCount > 0)
-            {
-                int fingerId = Input.GetTouch(0).fingerId;
-                return EventSystem.current.IsPointerOverGameObject(fingerId);
-            }
-            return EventSystem.current.IsPointerOverGameObject();
+            return Utils.IsPointerOverUI();
         }
 
         /// <summary>

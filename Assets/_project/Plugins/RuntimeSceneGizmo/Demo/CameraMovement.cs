@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using DG.Tweening;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -148,46 +149,43 @@ namespace RuntimeSceneGizmo
 				Quaternion.Euler(pitch, yaw, 0f);
 		}
 		
-		bool _isDragStartedOnUI = false;
-		
-		bool IsPointerOverUI()
-		{
-			var eventSystem = EventSystem.current;
-			if (eventSystem == null)
-				return false;
+		public static Func<bool> CustomIsPointerOverUICheck;
+		private static readonly List<RaycastResult> _cameraRaycastResults = new List<RaycastResult>();
+		private static PointerEventData _cameraPointerData;
 
-			// 1. Mobile Touches
+		private bool IsPointerOverUI()
+		{
+			if (CustomIsPointerOverUICheck != null)
+			{
+				return CustomIsPointerOverUICheck();
+			}
+
+			var eventSystem = EventSystem.current;
+			if (eventSystem == null) return false;
+
 			if (Input.touchCount > 0)
 			{
-				Touch touch = Input.GetTouch(0);
-
-				if (touch.phase == TouchPhase.Began)
+				for (int i = 0; i < Input.touchCount; i++)
 				{
-					_isDragStartedOnUI = eventSystem.IsPointerOverGameObject(touch.fingerId);
+					Touch t = Input.GetTouch(i);
+					if (IsScreenPositionOverUI(t.position, eventSystem)) return true;
 				}
-				else if (touch.phase == TouchPhase.Ended || touch.phase == TouchPhase.Canceled)
-				{
-					_isDragStartedOnUI = false;
-					return false;
-				}
-
-				return _isDragStartedOnUI;
-			}
-
-			// 2. Mouse / Editor / PC
-			if (Input.GetMouseButtonDown(0))
-			{
-				_isDragStartedOnUI = eventSystem.IsPointerOverGameObject();
-			}
-			else if (Input.GetMouseButtonUp(0))
-			{
-				_isDragStartedOnUI = false;
 				return false;
 			}
-            
-			if (Input.GetMouseButton(0)) return _isDragStartedOnUI;
 
+			if (IsScreenPositionOverUI(Input.mousePosition, eventSystem)) return true;
 			return eventSystem.IsPointerOverGameObject();
+		}
+
+		private static bool IsScreenPositionOverUI(Vector2 screenPos, EventSystem eventSystem)
+		{
+			if (eventSystem == null) return false;
+			if (_cameraPointerData == null) _cameraPointerData = new PointerEventData(eventSystem);
+			_cameraPointerData.Reset();
+			_cameraPointerData.position = screenPos;
+			_cameraRaycastResults.Clear();
+			eventSystem.RaycastAll(_cameraPointerData, _cameraRaycastResults);
+			return _cameraRaycastResults.Count > 0;
 		}
 	}
 }

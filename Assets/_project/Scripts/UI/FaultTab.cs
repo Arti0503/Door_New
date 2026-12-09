@@ -20,15 +20,20 @@ namespace CCEPL_CAD
         /// </summary>
         private void OnEnable()
         {
-            FaultBtn.onClick.AddListener(OnFaultClick);
+            if (FaultBtn == null) FaultBtn = GetComponent<Button>();
+            if (FaultBtn != null)
+            {
+                FaultBtn.onClick.RemoveListener(OnFaultClick);
+                FaultBtn.onClick.AddListener(OnFaultClick);
+            }
         }
 
         /// <summary>
-        /// Removes all event listeners from the button when the component is disabled to prevent memory leaks.
+        /// Removes the button click event listener when the component is disabled to prevent memory leaks.
         /// </summary>
         private void OnDisable()
         {
-            FaultBtn.onClick.RemoveAllListeners();
+            if (FaultBtn != null) FaultBtn.onClick.RemoveListener(OnFaultClick);
         }
 
         /// <summary>
@@ -41,10 +46,19 @@ namespace CCEPL_CAD
         }
 
         /// <summary>
-        /// Handles the button click by triggering the global fault selection event with this tab's fault index.
+        /// Handles the button click by triggering the global fault selection event when UI touch fault control is enabled.
         /// </summary>
         void OnFaultClick()
         {
+            bool allowUiTouch = RefManager.Instance != null &&
+                                RefManager.Instance.FaultManager != null &&
+                                RefManager.Instance.FaultManager.allowUITouchFaultControl;
+            if (!allowUiTouch)
+            {
+                return;
+            }
+
+            Debug.Log($"[FaultTab] Selected fault index: {_faultIndex}");
             EventManager.OnFaultClick?.Invoke(_faultIndex);
         }
 

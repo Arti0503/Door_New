@@ -17,6 +17,10 @@ namespace CCEPL_CAD
         public Faults faults;
         internal bool IsFaultStart = false;
         public bool playWithIdle = false;
+
+        [Header("UI Touch Mode")]
+        [Tooltip("Enable direct UI fault selection, fault switching, and Skip/Back/Reset buttons (disable for LabVIEW UDP-only fault control).")]
+        public bool allowUITouchFaultControl = false;
         
         // Playables Graph for standalone animation handling (Forward & Reverse)
         private PlayableGraph customGraph;
