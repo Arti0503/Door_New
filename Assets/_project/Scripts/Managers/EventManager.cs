@@ -36,8 +36,10 @@ namespace CCEPL_CAD
         public static Action<int, int> OnFaultStarted; // (faultCode, totalSteps)
         public static Action<int> RequestTriggerFault; // (faultCode)
         public static Action RequestResetFault;
+        public static Action OnFaultReset;
         public static Action RequestSkipStep;
         public static Action RequestPreviousStep;
+        public static Action<bool> OnFaultOperationModeChanged; // (true = UI mode, false = Auto mode)
         public static Action ModelSwitch;
         
         //HVAC Specific

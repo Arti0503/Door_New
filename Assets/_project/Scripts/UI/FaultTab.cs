@@ -55,6 +55,9 @@ namespace CCEPL_CAD
                                 RefManager.Instance.FaultManager.allowUITouchFaultControl;
             if (!allowUiTouch)
             {
+                EventManager.OnLogMessage?.Invoke(
+                    "Auto Mode is active. Switch to UI Mode to select faults from UI.",
+                    true);
                 return;
             }
 

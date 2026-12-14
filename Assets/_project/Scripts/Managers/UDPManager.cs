@@ -81,6 +81,8 @@ namespace CCEPL_CAD
             EventManager.OnFaultStarted += HandleFaultStarted;
             EventManager.ResetAnimation += HandleReset;
             EventManager.RequestResetFault += HandleReset;
+            EventManager.OnFaultReset += HandleReset;
+            EventManager.OnFaultOperationModeChanged += HandleFaultOperationModeChanged;
         }
 
         /// <summary>
@@ -95,6 +97,27 @@ namespace CCEPL_CAD
             EventManager.OnFaultStarted -= HandleFaultStarted;
             EventManager.ResetAnimation -= HandleReset;
             EventManager.RequestResetFault -= HandleReset;
+            EventManager.OnFaultReset -= HandleReset;
+            EventManager.OnFaultOperationModeChanged -= HandleFaultOperationModeChanged;
+        }
+
+        private bool IsAutoFaultOperationEnabled()
+        {
+            return RefManager.Instance == null ||
+                   RefManager.Instance.FaultManager == null ||
+                   !RefManager.Instance.FaultManager.allowUITouchFaultControl;
+        }
+
+        private void HandleFaultOperationModeChanged(bool useUIMode)
+        {
+            if (!useUIMode)
+            {
+                // Clear deduplication caches so Auto Mode UDP commands apply immediately upon switching back.
+                _lastReceivedMessage = string.Empty;
+                _lastFaultCommandAction = 0;
+                _lastFaultCodeTrigger = 0;
+                _lastFaultSkipTrigger = 0;
+            }
         }
 
         /// <summary>
@@ -595,48 +618,7 @@ namespace CCEPL_CAD
 
                     // Command Action: 0 = Idle, 1 = Trigger, 2 = Reset
                     // Also trigger if faultCode > 0 changed even if Command is 0 (matching HVAC)
-                    if (faultCommand == 1 || (faultCode > 0 && _lastFaultCodeTrigger != faultCode && faultCommand != 2))
-                    {
-                        if (faultCode > 0)
-                        {
-                            if (_lastFaultCommandAction != 1 || _lastFaultCodeTrigger != faultCode)
-                            {
-                                _lastFaultCommandAction = 1;
-                                _lastFaultCodeTrigger = faultCode;
-                                Debug.Log($"[UDPManager] LabVIEW Fault Trigger Received -> Fault Code: {faultCode} (Cause: {faultCause})");
-                                emittedStateTelemetry = true;
-                                EventManager.RequestTriggerFault?.Invoke(faultCode);
-                            }
-                        }
-                    }
-                    else if (faultCommand == 2) // Reset Fault
-                    {
-                        if (_lastFaultCommandAction != 2)
-                        {
-                            _lastFaultCommandAction = 2;
-                            _lastFaultCodeTrigger = 0;
-                            Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
-                            emittedStateTelemetry = true;
-                            EventManager.RequestResetFault?.Invoke();
-                            var resetAck = new FaultResetPayload();
-                            SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
-                        }
-                    }
-                    else if (faultCommand == 0) // Idle
-                    {
-                        _lastFaultCommandAction = 0;
-                        if (faultCode == 0)
-                        {
-                            _lastFaultCodeTrigger = 0;
-                        }
-                    }
-
-                    if (faultSkip == 1 && _lastFaultSkipTrigger != 1)
-                    {
-                        Debug.Log("[UDPManager] LabVIEW Fault Skip Step Received -> Executing Skip");
-                        EventManager.RequestSkipStep?.Invoke();
-                    }
-                    _lastFaultSkipTrigger = faultSkip;
+                    emittedStateTelemetry = ProcessFaultCommandParameters(faultCode, faultCommand, faultCause, faultSkip);
                 }
 
                 if (_sendFeedbackOnReceive && !emittedStateTelemetry)
@@ -680,22 +662,20 @@ namespace CCEPL_CAD
                     if (TryExtractFaultCode(obj, out int fCode))
                     {
                         Debug.Log($"[UDPManager] Triggering Fault from JSON command: {fCode}");
-                        EventManager.RequestTriggerFault?.Invoke(fCode);
+                        TryDispatchFaultTrigger(fCode);
                         return true;
                     }
                 }
                 else if (cmd == "reset" || cmd == "reset_fault" || cmd == "stop")
                 {
                     Debug.Log("[UDPManager] Resetting Fault from JSON command");
-                    EventManager.RequestResetFault?.Invoke();
-                    var resetAck = new FaultResetPayload();
-                    SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                    TryDispatchFaultReset();
                     return true;
                 }
                 else if (cmd == "skip" || cmd == "skip_step" || cmd == "next" || cmd == "next_step")
                 {
                     Debug.Log("[UDPManager] Skip Step from JSON command");
-                    EventManager.RequestSkipStep?.Invoke();
+                    TryDispatchFaultSkip();
                     return true;
                 }
                 // else if (cmd == "set_compression_highlights" || cmd == "compression_highlights" || cmd == "set_highlights" || cmd == "toggle_compression_highlights" || cmd == "compression")
@@ -734,7 +714,7 @@ namespace CCEPL_CAD
             if (TryExtractFaultCode(obj, out int directFaultCode))
             {
                 Debug.Log($"[UDPManager] Triggering Fault from direct JSON property: {directFaultCode}");
-                EventManager.RequestTriggerFault?.Invoke(directFaultCode);
+                TryDispatchFaultTrigger(directFaultCode);
                 return true;
             }
 
@@ -770,7 +750,7 @@ namespace CCEPL_CAD
                 if (TryExtractFaultCode(hvacObj, out int nestedCode))
                 {
                     Debug.Log($"[UDPManager] Triggering Fault from nested Hvac JSON: {nestedCode}");
-                    EventManager.RequestTriggerFault?.Invoke(nestedCode);
+                    TryDispatchFaultTrigger(nestedCode);
                     return true;
                 }
 
@@ -882,19 +862,28 @@ namespace CCEPL_CAD
                 }
             }
 
-            // Command Action: 0 = Idle, 1 = Trigger, 2 = Reset
-            if (faultCommand == 1 || (faultCommand != 2 && faultCode > 0)) // Trigger Fault
+            return ProcessFaultCommandParameters(faultCode, faultCommand, faultCause, 0);
+        }
+
+        private bool ProcessFaultCommandParameters(int faultCode, int faultCommand, int faultCause, int faultSkip)
+        {
+            if (!IsAutoFaultOperationEnabled())
             {
-                if (faultCode > 0)
+                return false;
+            }
+
+            bool executed = false;
+
+            // Command Action: 0 = Idle, 1 = Trigger, 2 = Reset
+            if (faultCommand == 1 || (faultCode > 0 && _lastFaultCodeTrigger != faultCode && faultCommand != 2))
+            {
+                if (faultCode > 0 && (_lastFaultCommandAction != 1 || _lastFaultCodeTrigger != faultCode))
                 {
-                    if (_lastFaultCommandAction != 1 || _lastFaultCodeTrigger != faultCode)
-                    {
-                        _lastFaultCommandAction = 1;
-                        _lastFaultCodeTrigger = faultCode;
-                        Debug.Log($"[UDPManager] LabVIEW Fault Trigger Received -> Fault Code: {faultCode} (Cause: {faultCause})");
-                        EventManager.RequestTriggerFault?.Invoke(faultCode);
-                        return true;
-                    }
+                    _lastFaultCommandAction = 1;
+                    _lastFaultCodeTrigger = faultCode;
+                    Debug.Log($"[UDPManager] LabVIEW Fault Trigger Received -> Fault Code: {faultCode} (Cause: {faultCause})");
+                    executed = true;
+                    EventManager.RequestTriggerFault?.Invoke(faultCode);
                 }
             }
             else if (faultCommand == 2) // Reset Fault
@@ -904,11 +893,11 @@ namespace CCEPL_CAD
                     _lastFaultCommandAction = 2;
                     _lastFaultCodeTrigger = 0;
                     Debug.Log("[UDPManager] LabVIEW Fault Reset Received -> Executing Reset");
+                    executed = true;
                     EventManager.RequestResetFault?.Invoke();
                     var resetAck = new FaultResetPayload();
                     SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
                 }
-                return true;
             }
             else if (faultCommand == 0) // Idle
             {
@@ -919,7 +908,46 @@ namespace CCEPL_CAD
                 }
             }
 
-            return false;
+            if (faultSkip == 1 && _lastFaultSkipTrigger != 1)
+            {
+                Debug.Log("[UDPManager] LabVIEW Fault Skip Step Received -> Executing Skip");
+                EventManager.RequestSkipStep?.Invoke();
+            }
+            _lastFaultSkipTrigger = faultSkip;
+
+            return executed;
+        }
+
+        private void TryDispatchFaultTrigger(int faultCode)
+        {
+            if (!IsAutoFaultOperationEnabled())
+            {
+                Debug.Log($"[UDPManager] Ignored network fault trigger ({faultCode}) because UI-based fault operation is active.");
+                return;
+            }
+            EventManager.RequestTriggerFault?.Invoke(faultCode);
+        }
+
+        private void TryDispatchFaultReset()
+        {
+            if (!IsAutoFaultOperationEnabled())
+            {
+                Debug.Log("[UDPManager] Ignored network fault reset because UI-based fault operation is active.");
+                return;
+            }
+            EventManager.RequestResetFault?.Invoke();
+            var resetAck = new FaultResetPayload();
+            SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+        }
+
+        private void TryDispatchFaultSkip()
+        {
+            if (!IsAutoFaultOperationEnabled())
+            {
+                Debug.Log("[UDPManager] Ignored network skip step because UI-based fault operation is active.");
+                return;
+            }
+            EventManager.RequestSkipStep?.Invoke();
         }
 
         private static int ExtractCompressorIndex(string name)
@@ -980,7 +1008,7 @@ namespace CCEPL_CAD
                 if (rawCode >= 100 && rawCode < 1000)
                 {
                     Debug.Log($"[UDPManager] Detected Raw Fault Code -> {rawCode}");
-                    EventManager.RequestTriggerFault?.Invoke(rawCode);
+                    TryDispatchFaultTrigger(rawCode);
                     return;
                 }
             }
@@ -990,9 +1018,7 @@ namespace CCEPL_CAD
             if (lower == "reset" || lower == "reset_fault")
             {
                 Debug.Log("[UDPManager] Detected Raw Reset Command");
-                EventManager.RequestResetFault?.Invoke();
-                var resetAck = new FaultResetPayload();
-                SendString(JsonConvert.SerializeObject(resetAck, Formatting.None));
+                TryDispatchFaultReset();
                 return;
             }
             // if (lower == "compression_on" || lower == "highlights_on" || lower == "compression_1")
@@ -1022,7 +1048,7 @@ namespace CCEPL_CAD
             if (lower == "skip" || lower == "skip_step" || lower == "next")
             {
                 Debug.Log("[UDPManager] Detected Raw Skip Command");
-                EventManager.RequestSkipStep?.Invoke();
+                TryDispatchFaultSkip();
                 return;
             }
 

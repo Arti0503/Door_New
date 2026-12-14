@@ -19,8 +19,10 @@ namespace CCEPL_CAD
         public bool playWithIdle = false;
 
         [Header("UI Touch Mode")]
-        [Tooltip("Enable direct UI fault selection, fault switching, and Skip/Back/Reset buttons (disable for LabVIEW UDP-only fault control).")]
+        [Tooltip("Enable direct UI fault selection, fault switching, and Skip/Back/Reset buttons (disable for Auto Mode UDP fault control).")]
         public bool allowUITouchFaultControl = false;
+
+        private bool _lastNotifiedUITouchFaultControl = false;
         
         // Playables Graph for standalone animation handling (Forward & Reverse)
         private PlayableGraph customGraph;
@@ -35,7 +37,39 @@ namespace CCEPL_CAD
         private void Awake()
         {
             Application.targetFrameRate = 120;
+            _lastNotifiedUITouchFaultControl = allowUITouchFaultControl;
         }
+
+        /// <summary>
+        /// Switches between Auto Mode (false) and UI Mode (true) fault operation and broadcasts the change.
+        /// </summary>
+        public void SetUITouchFaultControl(bool enabled)
+        {
+            if (allowUITouchFaultControl == enabled && _lastNotifiedUITouchFaultControl == enabled) return;
+
+            allowUITouchFaultControl = enabled;
+            _lastNotifiedUITouchFaultControl = enabled;
+            EventManager.OnFaultOperationModeChanged?.Invoke(allowUITouchFaultControl);
+        }
+
+        /// <summary>
+        /// Toggles between Auto Mode and UI Mode fault operation.
+        /// </summary>
+        public void ToggleUITouchFaultControl()
+        {
+            SetUITouchFaultControl(!allowUITouchFaultControl);
+        }
+
+#if UNITY_EDITOR
+        private void OnValidate()
+        {
+            if (Application.isPlaying && _lastNotifiedUITouchFaultControl != allowUITouchFaultControl)
+            {
+                _lastNotifiedUITouchFaultControl = allowUITouchFaultControl;
+                EventManager.OnFaultOperationModeChanged?.Invoke(allowUITouchFaultControl);
+            }
+        }
+#endif
 
         /// <summary>
         /// Subscribes to fault and animation lifecycle events, and schedules initial fault detection notification after a delay.

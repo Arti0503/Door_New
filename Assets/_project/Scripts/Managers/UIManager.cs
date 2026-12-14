@@ -4,6 +4,7 @@ using System.Linq;
 using CCEPL_CAD.Models;
 using DG.Tweening;
 using Newtonsoft.Json;
+using TMPro;
 using Unity.VisualScripting;
 using UnityEngine;
 using UnityEngine.UI;
@@ -45,14 +46,20 @@ namespace CCEPL_CAD
 
         private bool leftOpen = false;
         private bool rightOpen = false;
+        private bool faultSwitchOpen = false;
         public bool IsToolsOpen => leftOpen;
         public bool IsModesOpen => rightOpen;
+        public bool IsFaultSwitchOpen => faultSwitchOpen;
 
         private Vector2 toolsPanelOpenPos;
         private Vector2 toolsPanelClosedPos;
 
         private Vector2 modesPanelOpenPos;
         private Vector2 modesPanelClosedPos;
+
+        private Vector2 faultSwitchOpenPos;
+        private Vector2 faultSwitchClosedPos;
+        private bool _faultSwitchPositionsInitialized = false;
         Tween _faultAnimation;
         private Tool _tool;
         private int currentClipIndex = 0;
@@ -64,18 +71,28 @@ namespace CCEPL_CAD
 
         private void EnsurePanelPositions()
         {
-            if (_positionsInitialized) return;
-            if (_uiRef == null || _uiRef.ToolPanel == null || _uiRef.FaultPanel == null) return;
+            if (!_positionsInitialized && _uiRef != null && _uiRef.ToolPanel != null && _uiRef.FaultPanel != null)
+            {
+                toolsPanelOpenPos = _uiRef.ToolPanel.anchoredPosition;
+                modesPanelOpenPos = _uiRef.FaultPanel.anchoredPosition;
+                toolsPanelClosedPos = toolsPanelOpenPos + Vector2.left * (_uiRef.ToolPanel.rect.width + 50);
+                modesPanelClosedPos = modesPanelOpenPos + Vector2.right * (_uiRef.FaultPanel.rect.width + 50);
+                _positionsInitialized = true;
+            }
 
-            toolsPanelOpenPos = _uiRef.ToolPanel.anchoredPosition;
-            modesPanelOpenPos = _uiRef.FaultPanel.anchoredPosition;
-            toolsPanelClosedPos = toolsPanelOpenPos + Vector2.left * (_uiRef.ToolPanel.rect.width + 50);
-            modesPanelClosedPos = modesPanelOpenPos + Vector2.right * (_uiRef.FaultPanel.rect.width + 50);
-            _positionsInitialized = true;
+            if (!_faultSwitchPositionsInitialized && _uiRef != null && _uiRef.FaultSwitchPanel != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(_uiRef.FaultSwitchPanel);
+                float switchWidth = _uiRef.FaultSwitchPanel.rect.width;
+                if (switchWidth <= 1f) switchWidth = 372f;
+                faultSwitchOpenPos = _uiRef.FaultSwitchPanel.anchoredPosition;
+                faultSwitchClosedPos = new Vector2(-switchWidth, faultSwitchOpenPos.y);
+                _faultSwitchPositionsInitialized = true;
+            }
         }
 
         /// <summary>
-        /// Initializes panel anchor positions and places tools and fault mode panels offscreen in closed state.
+        /// Initializes panel anchor positions and places tools, fault mode, and fault operation switch panels offscreen in closed state.
         /// </summary>
         IEnumerator Start()
         {
@@ -85,6 +102,7 @@ namespace CCEPL_CAD
             _uiRef.FaultPanel.anchoredPosition = modesPanelClosedPos;
             leftOpen = false;
             rightOpen = false;
+            SetFaultSwitchUI(false, animate: false);
         }
 
         /// <summary>
@@ -94,17 +112,24 @@ namespace CCEPL_CAD
         private void OnEnable()
         {
             _uiRef = _refManager.UIReference;
+            EnsureFaultOperationSwitchUI();
             _uiRef.ToolsBtn.onClick.AddListener(ToggleToolsUI);
             _uiRef.ToolsBackBtn.onClick.AddListener(ToggleToolsUI);
             _uiRef.ModesBtn.onClick.AddListener(ToggleModesUI);
             _uiRef.ModesBackBtn.onClick.AddListener(ToggleModesUI);
             _uiRef.RepairedFaultSubmitBtn.onClick.AddListener(SubmitRepairedFault);
+            if (_uiRef.FaultSwitchArrowBtn != null)
+                _uiRef.FaultSwitchArrowBtn.onClick.AddListener(ToggleFaultSwitchUI);
+            if (_uiRef.AutoFaultModeBtn != null)
+                _uiRef.AutoFaultModeBtn.onClick.AddListener(SelectAutoFaultMode);
+            if (_uiRef.UIFaultModeBtn != null)
+                _uiRef.UIFaultModeBtn.onClick.AddListener(SelectUIFaultMode);
 
             // [REMOVED FROM UI] Skip, BackStep, and UI Reset buttons disabled/commented out
             if (_uiRef.SkipFaultStepBtn != null)
                 _uiRef.SkipFaultStepBtn.onClick.AddListener(() => SkipCurrentStep(true));
             if (_uiRef.BackStepBtn != null) _uiRef.BackStepBtn.onClick.AddListener(PreviousStep);
-            if (_uiRef.FaultResetBtn != null) _uiRef.FaultResetBtn.onClick.AddListener(RequestResetFault);
+            if (_uiRef.FaultResetBtn != null) _uiRef.FaultResetBtn.onClick.AddListener(RequestResetFaultFromUI);
 
             // Remove control buttons from exam mode toggle list so toggling modes never re-shows them
             if (_uiRef.HiddenObjectForExamMode != null)
@@ -159,6 +184,7 @@ namespace CCEPL_CAD
             EventManager.RequestTriggerFault += TriggerFaultFromNetwork;
             EventManager.RequestResetFault += RequestResetFault;
             EventManager.RequestSkipStep += HandleSkipRequest;
+            EventManager.OnFaultOperationModeChanged += HandleFaultOperationModeChanged;
             EventManager.ModelSwitch += ModelSwitch;
 
             if (_refManager != null && _refManager.FaultManager != null)
@@ -168,6 +194,8 @@ namespace CCEPL_CAD
                 if (_uiRef.BackStepBtn != null) _uiRef.BackStepBtn.gameObject.SetActive(isEasy);
             }
 
+            UpdateFaultOperationSwitchUI();
+            SetFaultSwitchUI(false, animate: false);
             HideRemovedControlButtons();
             Init();
         }
@@ -176,6 +204,241 @@ namespace CCEPL_CAD
             _refManager != null &&
             _refManager.FaultManager != null &&
             _refManager.FaultManager.allowUITouchFaultControl;
+
+        private void SelectAutoFaultMode() => SetFaultOperationMode(false);
+        private void SelectUIFaultMode() => SetFaultOperationMode(true);
+
+        /// <summary>
+        /// Toggles between Auto Mode and UI Mode fault operation.
+        /// </summary>
+        public void ToggleFaultOperationMode()
+        {
+            SetFaultOperationMode(!IsUITouchFaultControlEnabled());
+        }
+
+        /// <summary>
+        /// Sets the active fault operation source: false for Auto Mode UDP control, true for UI Mode control.
+        /// </summary>
+        public void SetFaultOperationMode(bool useUIMode)
+        {
+            if (_refManager == null || _refManager.FaultManager == null) return;
+
+            if (_refManager.FaultManager.allowUITouchFaultControl == useUIMode)
+            {
+                UpdateFaultOperationSwitchUI();
+                return;
+            }
+
+            _refManager.FaultManager.SetUITouchFaultControl(useUIMode);
+
+            if (useUIMode && !rightOpen)
+            {
+                SetModesUI(true);
+            }
+
+            EventManager.OnLogMessage?.Invoke(
+                useUIMode ? "Switched to UI Fault Operation Mode." : "Switched to Auto Fault Operation Mode.",
+                false);
+        }
+
+        private void HandleFaultOperationModeChanged(bool useUIMode)
+        {
+            UpdateFaultOperationSwitchUI();
+            HideRemovedControlButtons();
+        }
+
+        private void UpdateFaultOperationSwitchUI()
+        {
+            if (_uiRef == null) return;
+
+            bool isUIMode = IsUITouchFaultControlEnabled();
+            Color activeBg = new Color(0.82f, 0.13f, 0.16f, 1f);
+            Color inactiveBg = new Color(1f, 1f, 1f, 0f);
+            Color activeText = Color.white;
+            Color inactiveText = new Color(0.12f, 0.12f, 0.12f, 1f);
+
+            if (_uiRef.AutoFaultModeBg != null) _uiRef.AutoFaultModeBg.color = !isUIMode ? activeBg : inactiveBg;
+            if (_uiRef.AutoFaultModeText != null) _uiRef.AutoFaultModeText.color = !isUIMode ? activeText : inactiveText;
+
+            if (_uiRef.UIFaultModeBg != null) _uiRef.UIFaultModeBg.color = isUIMode ? activeBg : inactiveBg;
+            if (_uiRef.UIFaultModeText != null) _uiRef.UIFaultModeText.color = isUIMode ? activeText : inactiveText;
+        }
+
+        private void EnsureFaultOperationSwitchUI()
+        {
+            if (_uiRef == null) return;
+            if (_uiRef.FaultSwitchPanel != null &&
+                _uiRef.FaultSwitchArrowBtn != null &&
+                _uiRef.AutoFaultModeBtn != null &&
+                _uiRef.UIFaultModeBtn != null)
+            {
+                return;
+            }
+
+            Transform panelParent = _uiRef.ToolPanel != null ? _uiRef.ToolPanel.parent :
+                (_uiRef.FaultPanel != null ? _uiRef.FaultPanel.parent : null);
+            if (panelParent == null) return;
+
+            if (_uiRef.FaultSwitchOpenArrowSprite == null && _uiRef.ModesBackBtn != null)
+            {
+                var modesArrowImg = _uiRef.ModesBackBtn.GetComponent<Image>();
+                if (modesArrowImg != null) _uiRef.FaultSwitchOpenArrowSprite = modesArrowImg.sprite;
+            }
+            if (_uiRef.FaultSwitchCloseArrowSprite == null && _uiRef.ToolsBackBtn != null)
+            {
+                var toolsArrowImg = _uiRef.ToolsBackBtn.GetComponent<Image>();
+                if (toolsArrowImg != null) _uiRef.FaultSwitchCloseArrowSprite = toolsArrowImg.sprite;
+            }
+
+            Transform existing = panelParent.Find("FaultOperationSwitch");
+            GameObject switchGo;
+            if (existing == null)
+            {
+                Sprite pillSprite = null;
+                TMP_FontAsset fontAsset = _uiRef.TestModeToggleText != null ? _uiRef.TestModeToggleText.font : null;
+
+                Transform modelTab = panelParent.Find("ModelTab");
+                if (modelTab != null)
+                {
+                    Image modelImg = modelTab.GetComponent<Image>();
+                    if (modelImg != null) pillSprite = modelImg.sprite;
+                    if (fontAsset == null)
+                    {
+                        TMP_Text modelTmp = modelTab.GetComponentInChildren<TMP_Text>(true);
+                        if (modelTmp != null) fontAsset = modelTmp.font;
+                    }
+                }
+
+                switchGo = new GameObject("FaultOperationSwitch", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(HorizontalLayoutGroup), typeof(ContentSizeFitter));
+                switchGo.transform.SetParent(panelParent, false);
+                var switchRt = switchGo.GetComponent<RectTransform>();
+                switchRt.anchorMin = new Vector2(0f, 1f);
+                switchRt.anchorMax = new Vector2(0f, 1f);
+                switchRt.pivot = new Vector2(0f, 1f);
+                switchRt.anchoredPosition = new Vector2(20f, -30f);
+
+                var switchImg = switchGo.GetComponent<Image>();
+                switchImg.sprite = pillSprite;
+                switchImg.type = pillSprite != null ? Image.Type.Sliced : Image.Type.Simple;
+                switchImg.pixelsPerUnitMultiplier = 1.87f;
+                switchImg.color = Color.white;
+
+                var hlg = switchGo.GetComponent<HorizontalLayoutGroup>();
+                hlg.padding = new RectOffset(8, 8, 6, 6);
+                hlg.spacing = 6f;
+                hlg.childAlignment = TextAnchor.MiddleCenter;
+                hlg.childControlWidth = true;
+                hlg.childControlHeight = true;
+                hlg.childForceExpandWidth = true;
+                hlg.childForceExpandHeight = true;
+
+                var fitter = switchGo.GetComponent<ContentSizeFitter>();
+                fitter.horizontalFit = ContentSizeFitter.FitMode.PreferredSize;
+                fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+                (Button btn, Image bg, TMP_Text label) CreateModeButton(string goName, string title)
+                {
+                    var btnGo = new GameObject(goName, typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Button), typeof(LayoutElement));
+                    btnGo.transform.SetParent(switchGo.transform, false);
+
+                    var bg = btnGo.GetComponent<Image>();
+                    bg.sprite = pillSprite;
+                    bg.type = pillSprite != null ? Image.Type.Sliced : Image.Type.Simple;
+                    bg.pixelsPerUnitMultiplier = 1.87f;
+
+                    var btn = btnGo.GetComponent<Button>();
+                    btn.targetGraphic = bg;
+                    btn.transition = Selectable.Transition.None;
+
+                    var le = btnGo.GetComponent<LayoutElement>();
+                    le.preferredWidth = 175f;
+                    le.preferredHeight = 44f;
+
+                    var lblGo = new GameObject("Label", typeof(RectTransform), typeof(CanvasRenderer), typeof(TextMeshProUGUI));
+                    lblGo.transform.SetParent(btnGo.transform, false);
+                    var lblRt = lblGo.GetComponent<RectTransform>();
+                    lblRt.anchorMin = Vector2.zero;
+                    lblRt.anchorMax = Vector2.one;
+                    lblRt.offsetMin = new Vector2(8f, 4f);
+                    lblRt.offsetMax = new Vector2(-8f, -4f);
+
+                    var tmp = lblGo.GetComponent<TextMeshProUGUI>();
+                    tmp.text = title;
+                    if (fontAsset != null) tmp.font = fontAsset;
+                    tmp.fontSize = 20f;
+                    tmp.fontStyle = FontStyles.UpperCase | FontStyles.Bold;
+                    tmp.alignment = TextAlignmentOptions.Center;
+                    tmp.raycastTarget = false;
+
+                    return (btn, bg, tmp);
+                }
+
+                var auto = CreateModeButton("AutoFaultModeBtn", "AUTO MODE");
+                var ui = CreateModeButton("UIFaultModeBtn", "UI MODE");
+
+                _uiRef.AutoFaultModeBtn = auto.btn;
+                _uiRef.AutoFaultModeBg = auto.bg;
+                _uiRef.AutoFaultModeText = auto.label;
+                _uiRef.UIFaultModeBtn = ui.btn;
+                _uiRef.UIFaultModeBg = ui.bg;
+                _uiRef.UIFaultModeText = ui.label;
+            }
+            else
+            {
+                switchGo = existing.gameObject;
+                var autoTransform = existing.Find("AutoFaultModeBtn");
+                var uiTransform = existing.Find("UIFaultModeBtn");
+                if (autoTransform != null)
+                {
+                    _uiRef.AutoFaultModeBtn = autoTransform.GetComponent<Button>();
+                    _uiRef.AutoFaultModeBg = autoTransform.GetComponent<Image>();
+                    _uiRef.AutoFaultModeText = autoTransform.GetComponentInChildren<TMP_Text>(true);
+                }
+                if (uiTransform != null)
+                {
+                    _uiRef.UIFaultModeBtn = uiTransform.GetComponent<Button>();
+                    _uiRef.UIFaultModeBg = uiTransform.GetComponent<Image>();
+                    _uiRef.UIFaultModeText = uiTransform.GetComponentInChildren<TMP_Text>(true);
+                }
+            }
+
+            _uiRef.FaultSwitchPanel = switchGo.GetComponent<RectTransform>();
+
+            Transform arrowTransform = switchGo.transform.Find("FaultSwitchArrowBtn");
+            if (arrowTransform == null)
+            {
+                var arrowGo = new GameObject("FaultSwitchArrowBtn", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Button), typeof(LayoutElement));
+                arrowGo.transform.SetParent(switchGo.transform, false);
+
+                var arrowLe = arrowGo.GetComponent<LayoutElement>();
+                arrowLe.ignoreLayout = true;
+
+                var arrowRt = arrowGo.GetComponent<RectTransform>();
+                arrowRt.anchorMin = new Vector2(1f, 0.5f);
+                arrowRt.anchorMax = new Vector2(1f, 0.5f);
+                arrowRt.pivot = new Vector2(0f, 0.5f);
+                arrowRt.anchoredPosition = Vector2.zero;
+                arrowRt.sizeDelta = new Vector2(28f, 56f);
+
+                var arrowImg = arrowGo.GetComponent<Image>();
+                arrowImg.sprite = _uiRef.FaultSwitchOpenArrowSprite;
+                arrowImg.type = Image.Type.Simple;
+                arrowImg.preserveAspect = false;
+                arrowImg.color = Color.white;
+
+                var arrowBtn = arrowGo.GetComponent<Button>();
+                arrowBtn.targetGraphic = arrowImg;
+                arrowBtn.transition = Selectable.Transition.ColorTint;
+
+                _uiRef.FaultSwitchArrowBtn = arrowBtn;
+                _uiRef.FaultSwitchArrowImage = arrowImg;
+            }
+            else
+            {
+                _uiRef.FaultSwitchArrowBtn = arrowTransform.GetComponent<Button>();
+                _uiRef.FaultSwitchArrowImage = arrowTransform.GetComponent<Image>();
+            }
+        }
 
         private void HideRemovedControlButtons()
         {
@@ -223,6 +486,9 @@ namespace CCEPL_CAD
             _uiRef.ModesBtn.onClick.RemoveAllListeners();
             _uiRef.ModesBackBtn.onClick.RemoveAllListeners();
             _uiRef.RepairedFaultSubmitBtn.onClick.RemoveAllListeners();
+            if (_uiRef.FaultSwitchArrowBtn != null) _uiRef.FaultSwitchArrowBtn.onClick.RemoveListener(ToggleFaultSwitchUI);
+            if (_uiRef.AutoFaultModeBtn != null) _uiRef.AutoFaultModeBtn.onClick.RemoveListener(SelectAutoFaultMode);
+            if (_uiRef.UIFaultModeBtn != null) _uiRef.UIFaultModeBtn.onClick.RemoveListener(SelectUIFaultMode);
             if (_uiRef.SkipFaultStepBtn != null) _uiRef.SkipFaultStepBtn.onClick.RemoveAllListeners();
             if (_uiRef.BackStepBtn != null) _uiRef.BackStepBtn.onClick.RemoveAllListeners();
             if (_uiRef.FaultResetBtn != null) _uiRef.FaultResetBtn.onClick.RemoveAllListeners();
@@ -242,6 +508,7 @@ namespace CCEPL_CAD
             EventManager.RequestTriggerFault -= TriggerFaultFromNetwork;
             EventManager.RequestResetFault -= RequestResetFault;
             EventManager.RequestSkipStep -= HandleSkipRequest;
+            EventManager.OnFaultOperationModeChanged -= HandleFaultOperationModeChanged;
             EventManager.ModelSwitch -= ModelSwitch;
         }
 
@@ -320,6 +587,44 @@ namespace CCEPL_CAD
         /// Toggles the visibility of the fault modes panel between open and closed positions using DOTween animation.
         /// </summary>
         private void ToggleModesUI() => SetModesUI(!rightOpen);
+
+        /// <summary>
+        /// Slides the fault operation switch drawer open or closed and updates the arrow tab sprite.
+        /// </summary>
+        public void SetFaultSwitchUI(bool open, bool animate = true)
+        {
+            EnsurePanelPositions();
+            if (_uiRef == null || _uiRef.FaultSwitchPanel == null) return;
+            if (animate && faultSwitchOpen == open) return;
+
+            faultSwitchOpen = open;
+            Vector2 targetPos = open ? faultSwitchOpenPos : faultSwitchClosedPos;
+
+            _uiRef.FaultSwitchPanel.DOKill();
+            if (animate)
+            {
+                _uiRef.FaultSwitchPanel.DOAnchorPos(targetPos, 0.35f)
+                    .SetEase(open ? Ease.OutBack : Ease.OutCubic);
+            }
+            else
+            {
+                _uiRef.FaultSwitchPanel.anchoredPosition = targetPos;
+            }
+
+            if (_uiRef.FaultSwitchArrowImage != null)
+            {
+                Sprite targetSprite = open ? _uiRef.FaultSwitchCloseArrowSprite : _uiRef.FaultSwitchOpenArrowSprite;
+                if (targetSprite != null)
+                {
+                    _uiRef.FaultSwitchArrowImage.sprite = targetSprite;
+                }
+            }
+
+            if (_uiRef.AutoFaultModeBtn != null) _uiRef.AutoFaultModeBtn.interactable = open;
+            if (_uiRef.UIFaultModeBtn != null) _uiRef.UIFaultModeBtn.interactable = open;
+        }
+
+        private void ToggleFaultSwitchUI() => SetFaultSwitchUI(!faultSwitchOpen);
 
         #region Automate Scroll UI
 
@@ -589,6 +894,12 @@ namespace CCEPL_CAD
 
         public void TriggerFaultFromNetwork(int faultCode)
         {
+            if (IsUITouchFaultControlEnabled())
+            {
+                Debug.Log($"[UIManager] Ignored network fault trigger ({faultCode}) because UI-based fault operation is active.");
+                return;
+            }
+
             EnsureFaultsLoaded();
             if (_faults == null || _faults.FaultList == null)
             {
@@ -926,6 +1237,15 @@ namespace CCEPL_CAD
             ResetUI();
             _runningFaultProgress = null;
             EventManager.OnFaultCompleted?.Invoke();
+        }
+
+        private void RequestResetFaultFromUI()
+        {
+            if (_refManager != null && _refManager.FaultManager != null && _refManager.FaultManager.IsFaultStart)
+            {
+                RequestResetFault();
+                EventManager.OnFaultReset?.Invoke();
+            }
         }
 
         private void RequestResetFault()

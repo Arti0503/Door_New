@@ -68,6 +68,19 @@ namespace CCEPL_CAD
         public TMP_Text MistakeCounterText;
         public GameObject MistakeCounterBadge;
 
+        [Space(5), Header("Fault Operation Switch References")]
+        public RectTransform FaultSwitchPanel;
+        public Button FaultSwitchArrowBtn;
+        public Image FaultSwitchArrowImage;
+        public Sprite FaultSwitchOpenArrowSprite;
+        public Sprite FaultSwitchCloseArrowSprite;
+        public Button AutoFaultModeBtn;
+        public Image AutoFaultModeBg;
+        public TMP_Text AutoFaultModeText;
+        public Button UIFaultModeBtn;
+        public Image UIFaultModeBg;
+        public TMP_Text UIFaultModeText;
+
         [Space(5), Header("Video Panel References")]
         public RectTransform VideoPanel;
         public VideoPlayer VideoPlayer;
